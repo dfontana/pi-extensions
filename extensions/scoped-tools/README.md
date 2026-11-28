@@ -52,7 +52,7 @@ Config is read once, on the first session start. Edit the YAML, then reload Pi t
 1. **Validation** — each parameter with a `validationCmd` is checked via `bash -c '<validationCmd>' scoped-tools <value>`: the value is `"$1"` inside the script (works with pipelines and regex checks). Non-zero exit rejects the call, returning the script's stderr to the agent.
 2. **Hidden parameters** — evaluated in declaration order with `bash -c`; stdout (trailing newline stripped) becomes the value. Each `valueFromCmd` may reference tool parameters and earlier hidden parameters. A failure aborts the call.
 3. **Command** — all values are substituted into `commandTemplate` and the result runs via `bash -c` in the session's working directory, inheriting Pi's environment.
-4. **Result** — exit 0 returns stdout (stderr, when non-empty, is appended under a `[stderr]` marker); non-zero exit fails the call with stderr.
+4. **Result** — exit 0 returns stdout (stderr, when non-empty, is appended under a `[stderr]` marker); an unsuccessful, aborted, or timed-out subprocess fails the call. Large results and diagnostics are limited and marked `[output truncated]`. A hidden value that exceeds the capture limit fails rather than being substituted partially.
 
 ## Template substitution
 

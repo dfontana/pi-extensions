@@ -5,10 +5,9 @@
  * to the bottom, so there the keys fall through and no marker is drawn.
  *
  * pi loads every extension with its own module cache, so each extension that
- * imports this file gets a separate copy. All state therefore lives on
- * globalThis under a versioned symbol, shared by the tool rows (which draw the
- * selection marker and apply per-row expansion) and the editor (which owns the
- * keys).
+ * imports this file gets a separate copy. Only the editor's selection and
+ * transient probe state live on globalThis under a versioned symbol; expansion
+ * overrides and widths belong to the host's per-row renderer state.
  *
  * pi gives extensions no handle to the transcript's rows or their positions, so
  * the editor locates rows with a probe: it renders the transcript document once
@@ -16,93 +15,91 @@
  * marker carrying its toolCallId, and the marker line indexes give both the
  * rows' order and their line offsets. Probe output never reaches the terminal.
  *
- * Per-row expansion is fixed: toggling a row stores an explicit expanded or
- * collapsed state that ignores the global state. Changing the global state
- * (ctrl+o) clears every per-row override, so it still resets all rows at once.
+ * Toggling a row stores an explicit expanded or collapsed state for that row.
+ * Ctrl+O still changes the default for rows without an override.
  */
 
 import type { Component, TUI } from "@earendil-works/pi-tui";
 
-const STATE = Symbol.for("pi-extensions.tool-focus.v1");
+const STATE = Symbol.for("pi-extensions.tool-focus.v2");
 const PROBE_PREFIX = "\x1b]7777;pi-tool-focus=";
 const PROBE_SUFFIX = "\x07";
 /** Delay before re-scrolling once pi has laid out a frame with the new content. */
 const RETRY_SCROLL_MS = 50;
 
-interface FocusState {
-  selected: string | undefined;
-  overrides: Map<string, boolean>;
-  invalidators: Map<string, () => void>;
-  /** Last global expanded state a row rendered with; a change clears overrides. */
-  global: boolean | undefined;
-  probing: boolean;
-  /** The editor's TUI; the feature is only active while it is fullscreen. */
-  tui: TUI | undefined;
-  /** Width each row's title last rendered at, outside and during a probe. */
-  widths: Map<string, number>;
-  probeWidths: Map<string, number>;
+/** Row-local identity and settings; holding this record never retains a component. */
+export interface ToolRowFocus {
+  override?: boolean;
+  width?: number;
+  hostExpanded?: boolean;
+  defaultExpanded?: boolean;
 }
+
+interface ProbedRow {
+  row: ToolRowFocus;
+  width: number;
+  invalidate: () => void;
+}
+
+interface FocusState {
+  selected?: ToolRowFocus;
+  tui?: TUI;
+  getToolsExpanded?: () => boolean;
+  probe?: Map<string, ProbedRow>;
+}
+
+const root = globalThis as Record<symbol, unknown>;
 
 function focus(): FocusState {
-  const root = globalThis as Record<symbol, unknown>;
-  return (root[STATE] ??= {
-    selected: undefined,
-    overrides: new Map(),
-    invalidators: new Map(),
-    global: undefined,
-    probing: false,
-    tui: undefined,
-    widths: new Map(),
-    probeWidths: new Map(),
-  }) as FocusState;
+  return (root[STATE] ??= {}) as FocusState;
 }
 
-/** Forget the selection and every per-row override (e.g. for a new session). */
-export function resetToolFocus(): void {
-  const state = focus();
-  state.selected = undefined;
-  state.overrides.clear();
-  state.invalidators.clear();
-  state.global = undefined;
-  state.probing = false;
-  state.widths.clear();
-  state.probeWidths.clear();
+/** Drop the editor's TUI and selection when the editor is uninstalled. */
+export function resetToolFocus(tui?: TUI): void {
+  if (!tui || focus().tui === tui) delete root[STATE];
 }
 
 // ---- row side ---------------------------------------------------------------
 
-/** Record the latest redraw callback for a row. */
-export function trackToolRow(id: string, invalidate: () => void): void {
-  focus().invalidators.set(id, invalidate);
+export function toolRowFocus(state: { toolRowFocus?: ToolRowFocus }): ToolRowFocus {
+  return (state.toolRowFocus ??= {});
 }
 
-/** The row's effective expanded state given pi's global state. */
-export function toolRowExpanded(id: string | undefined, globalExpanded: boolean): boolean {
-  const state = focus();
-  if (state.global !== undefined && state.global !== globalExpanded) state.overrides.clear();
-  state.global = globalExpanded;
-  if (id === undefined) return globalExpanded;
-  return state.overrides.get(id) ?? globalExpanded;
+/** The row's effective expansion, with pi's own expansion state as a fallback. */
+export function toolRowExpanded(state: { toolRowFocus?: ToolRowFocus }, expanded: boolean): boolean {
+  const row = toolRowFocus(state);
+  const defaultExpanded = focus().getToolsExpanded?.();
+  // Pi updates this row's flag for both a click and Ctrl+O. Only a click
+  // should toggle an existing override.
+  if (row.override !== undefined && row.hostExpanded !== expanded &&
+      (defaultExpanded === undefined || row.defaultExpanded === defaultExpanded)) {
+    row.override = !row.override;
+  }
+  row.hostExpanded = expanded;
+  row.defaultExpanded = defaultExpanded;
+  return row.override ?? expanded;
 }
 
 /** Selected rows show a marker only while the editor's TUI is fullscreen. */
-export function isToolRowSelected(id: string | undefined): boolean {
+export function isToolRowSelected(row: ToolRowFocus): boolean {
   const state = focus();
-  return id !== undefined && state.selected === id && state.tui !== undefined && isFullscreen(state.tui);
+  return state.selected === row && state.tui !== undefined && isFullscreen(state.tui);
 }
 
-/**
- * Called from a row title's render(). Returns an invisible prefix for the
- * title's first line while the editor is probing, and an empty string otherwise.
- */
-export function toolRowRendered(id: string | undefined, width: number): string {
+/** Only borrow redraw callbacks from titles in the current transcript probe. */
+export function toolRowRendered(
+  id: string | undefined,
+  row: ToolRowFocus,
+  width: number,
+  invalidate: () => void,
+): string {
   if (id === undefined) return "";
-  const state = focus();
-  if (!state.probing) {
-    state.widths.set(id, width);
+  const probe = focus().probe;
+  if (!probe) {
+    row.width = width;
     return "";
   }
-  state.probeWidths.set(id, width);
+  probe.set(id, { row, width, invalidate });
   return `${PROBE_PREFIX}${id}${PROBE_SUFFIX}`;
 }
 
@@ -113,8 +110,8 @@ export function toolRowRendered(id: string | undefined, width: number): string {
  * regular/fullscreen switches, so the feature turns itself off in regular mode
  * and back on in fullscreen, keeping the selection in between.
  */
-export function attachToolFocus(tui: TUI): void {
-  focus().tui = tui;
+export function attachToolFocus(tui: TUI, getToolsExpanded: () => boolean): void {
+  root[STATE] = { tui, getToolsExpanded } satisfies FocusState;
 }
 
 /** Only fullscreen can scroll to a row, so tool focus is inactive otherwise. */
@@ -130,11 +127,8 @@ interface ScrollableTui {
   scrollBy?: (lines: number) => void;
 }
 
-interface LocatedRows {
-  /** Row ids in transcript order. */
-  order: string[];
-  /** Title line offset of each row within the transcript. */
-  lines: Map<string, number>;
+interface LocatedRow extends ProbedRow {
+  line: number;
 }
 
 const PROBE_PATTERN = new RegExp(`${escapeRegExp(PROBE_PREFIX)}([^\\x07]*)${escapeRegExp(PROBE_SUFFIX)}`);
@@ -156,66 +150,52 @@ function terminalColumns(tui: TUI): number {
   return Math.max(1, (tui as { terminal?: { columns?: number } }).terminal?.columns ?? 80);
 }
 
-function locateRows(tui: TUI): LocatedRows {
-  const located: LocatedRows = { order: [], lines: new Map() };
+function locateRows(tui: TUI): LocatedRow[] {
+  let located: LocatedRow[] = [];
   const document = transcript(tui);
   if (!document) return located;
 
   const state = focus();
   const columns = terminalColumns(tui);
-  // Fullscreen may reserve a scrollbar column. Offsets are only right at the
-  // width pi rendered the transcript at, which shows as rows' titles probing
-  // at the width they last really rendered at.
+  // Match the last painted width: fullscreen may reserve a scrollbar column.
   for (const width of columns > 1 ? [columns, columns - 1] : [columns]) {
-    located.order = [];
-    located.lines = new Map();
-    state.probeWidths.clear();
-    state.probing = true;
+    located = [];
+    const probe = (state.probe = new Map<string, ProbedRow>());
     try {
       document.render(width).forEach((line, index) => {
         const id = PROBE_PATTERN.exec(line)?.[1];
-        if (id === undefined || located.lines.has(id)) return;
-        located.order.push(id);
-        located.lines.set(id, index);
+        if (id === undefined) return;
+        const row = probe.get(id);
+        if (!row) return;
+        probe.delete(id);
+        located.push({ ...row, line: index });
       });
     } catch {
       // A component that cannot render outside a frame leaves nothing to select.
     } finally {
-      state.probing = false;
+      state.probe = undefined;
     }
-    const sample = located.order.find((id) => state.widths.has(id));
-    if (sample === undefined || state.widths.get(sample) === state.probeWidths.get(sample)) break;
-  }
-
-  for (const map of [state.invalidators, state.widths]) {
-    for (const id of map.keys()) {
-      if (!located.lines.has(id)) map.delete(id);
-    }
+    const sample = located.find(({ row }) => row.width !== undefined);
+    if (sample === undefined || sample.row.width === sample.width) break;
   }
   return located;
 }
 
-function redraw(ids: Array<string | undefined>): void {
-  const state = focus();
-  for (const id of new Set(ids)) {
-    if (id !== undefined) state.invalidators.get(id)?.();
-  }
-}
-
 /** Scroll the fullscreen transcript so the row's title line is the top line. */
-function scrollToTop(tui: TUI, id: string, retry = true): void {
+function scrollToTop(tui: TUI, row: ToolRowFocus, retry = true): void {
   const scrollable = tui as unknown as ScrollableTui;
   const top = scrollable.viewportTop;
   if (typeof top !== "number" || typeof scrollable.scrollBy !== "function") return;
   // Re-probe: the selection marker and expansion change line offsets.
-  const line = locateRows(tui).lines.get(id);
+  const line = locateRows(tui).find((located) => located.row === row)?.line;
   if (line === undefined || line === top) return;
   scrollable.scrollBy(line - top);
   // pi clamps to the last frame's content height, so a row that just expanded
   // near the end may only reach the top once the next frame lays it out.
   if (retry && scrollable.viewportTop !== line) {
     setTimeout(() => {
-      if (focus().selected === id && isFullscreen(tui)) scrollToTop(tui, id, false);
+      const current = focus();
+      if (current.selected === row && current.tui && isFullscreen(current.tui)) scrollToTop(current.tui, row, false);
     }, RETRY_SCROLL_MS).unref?.();
   }
 }
@@ -226,29 +206,30 @@ function scrollToTop(tui: TUI, id: string, retry = true): void {
  * row is selected afterwards.
  */
 export function moveToolSelection(tui: TUI, direction: -1 | 1): boolean {
-  if (!isFullscreen(tui)) return false;
-  const { order } = locateRows(tui);
+  const state = focus();
+  if (state.tui !== tui || !isFullscreen(tui)) return false;
+  const order = locateRows(tui);
   if (order.length === 0) return false;
 
-  const state = focus();
-  const current = state.selected === undefined ? -1 : order.indexOf(state.selected);
+  const current = order.findIndex(({ row }) => row === state.selected);
   const index = current < 0 ? order.length - 1 : Math.max(0, Math.min(order.length - 1, current + direction));
-  const previous = state.selected;
-  state.selected = order[index];
-  redraw([previous, state.selected]);
-  scrollToTop(tui, state.selected!);
+  const next = order[index];
+  state.selected = next.row;
+  if (current >= 0 && current !== index) order[current].invalidate();
+  next.invalidate();
+  scrollToTop(tui, next.row);
   return true;
 }
 
 /** Toggle the selected row's expansion. Returns false when nothing is selected. */
 export function toggleSelectedTool(tui: TUI): boolean {
-  if (!isFullscreen(tui)) return false;
   const state = focus();
-  const id = state.selected;
-  if (id === undefined || !locateRows(tui).lines.has(id)) return false;
-  state.overrides.set(id, !(state.overrides.get(id) ?? state.global ?? false));
-  redraw([id]);
-  scrollToTop(tui, id);
+  if (state.tui !== tui || !isFullscreen(tui) || !state.selected) return false;
+  const selected = locateRows(tui).find(({ row }) => row === state.selected);
+  if (!selected) return false;
+  selected.row.override = !(selected.row.override ?? selected.row.hostExpanded);
+  selected.invalidate();
+  scrollToTop(tui, selected.row);
   return true;
 }
 
@@ -257,12 +238,11 @@ export function toggleSelectedTool(tui: TUI): boolean {
  * row is no longer in the transcript, so the key can fall through.
  */
 export function clearToolSelection(tui: TUI): boolean {
-  if (!isFullscreen(tui)) return false;
   const state = focus();
-  const id = state.selected;
-  if (id === undefined) return false;
+  if (state.tui !== tui || !isFullscreen(tui) || !state.selected) return false;
+  const selected = locateRows(tui).find(({ row }) => row === state.selected);
   state.selected = undefined;
-  if (!locateRows(tui).lines.has(id)) return false;
-  redraw([id]);
+  if (!selected) return false;
+  selected.invalidate();
   return true;
 }

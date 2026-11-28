@@ -239,31 +239,21 @@ function routeRank(route: ModelRouteClass): number {
   return 2;
 }
 
-function sameFamilyAndRoute(a: ModelCandidate, b: ModelCandidate): boolean {
-  return a.vendor !== undefined && a.vendor === b.vendor && a.family === b.family && a.route === b.route;
-}
-
-/**
- * The one comparator shared by model-query consumers. Lower values sort first.
- * Registry enumeration order is deliberately never consulted.
- */
-function compareModelCandidates(
-  a: ModelCandidate,
-  b: ModelCandidate,
-  activeBaseId?: string,
-  compareIntelligence = false,
-): number {
+function compareCandidatePriority(a: ModelCandidate, b: ModelCandidate, activeBaseId?: string): number {
   return (
     routeRank(a.routeClass) - routeRank(b.routeClass) ||
     a.group - b.group ||
-    (compareIntelligence ? compareNumbersDescending(a.rank ?? -1, b.rank ?? -1) : 0) ||
-    (activeBaseId !== undefined
-      ? Number(a.baseId === activeBaseId) - Number(b.baseId === activeBaseId)
-      : 0) ||
-    (sameFamilyAndRoute(a, b) ? compareVersions(a.version, b.version) || b.releaseDate - a.releaseDate : 0) ||
-    b.model.contextWindow - a.model.contextWindow ||
-    (canonicalModel(a.model) < canonicalModel(b.model) ? -1 : canonicalModel(a.model) > canonicalModel(b.model) ? 1 : 0)
+    (activeBaseId === undefined
+      ? 0
+      : compareNumbersDescending(a.rank ?? -1, b.rank ?? -1) ||
+        Number(a.baseId === activeBaseId) - Number(b.baseId === activeBaseId))
   );
+}
+
+function compareContextAndId(a: ModelCandidate, b: ModelCandidate): number {
+  const aId = canonicalModel(a.model);
+  const bId = canonicalModel(b.model);
+  return b.model.contextWindow - a.model.contextWindow || (aId < bId ? -1 : aId > bId ? 1 : 0);
 }
 
 function exactMatches(reference: string, available: readonly Model<Api>[]): Model<Api>[] | undefined {
@@ -354,7 +344,7 @@ export function resolveModelQuery(input: ResolveModelQueryInput): ModelQueryResu
   validateOptions(input);
 
   const currentRank = current ? modelTier(current) : undefined;
-  const activeBase = current ? baseId(current) : undefined;
+  const activeBase = intelligence && current ? baseId(current) : undefined;
 
   if (intelligence && !current) {
     throw new Error(`intelligence=${intelligence} requires a recognized active model for relative selection.`);
@@ -375,29 +365,34 @@ export function resolveModelQuery(input: ResolveModelQueryInput): ModelQueryResu
     );
   }
 
-  const identityMatches = resolveIdentity(model, available);
-  const eligible: ModelCandidate[] = [];
-  for (const candidateModel of identityMatches) {
+  const priority = (a: ModelCandidate, b: ModelCandidate) => compareCandidatePriority(a, b, activeBase);
+  const finalists = new Map<string | Model<Api>, ModelCandidate>();
+  for (const candidateModel of resolveIdentity(model, available)) {
     const vendor = detectModelVendor(candidateModel);
     if (excludeCurrentVendor && vendor !== undefined && vendor === currentVendor) continue;
     if (thinking && !getSupportedThinkingLevels(candidateModel).includes(thinking)) continue;
     if (minimumContextWindow !== undefined && candidateModel.contextWindow < minimumContextWindow) continue;
 
     const candidate = candidateFor(candidateModel, 0);
-    const group = intelligenceGroup(candidate, intelligence, currentRank);
-    if (group >= 99) continue;
-    eligible.push({ ...candidate, group });
+    candidate.group = intelligenceGroup(candidate, intelligence, currentRank);
+    if (candidate.group >= 99) continue;
+
+    // Choose one representative per known family/route; comparing versions
+    // only for some pairs in a global sort can produce preference cycles.
+    const key = vendor === undefined ? candidateModel : JSON.stringify([vendor, candidate.family, candidate.route]);
+    const previous = finalists.get(key);
+    if (!previous || (priority(candidate, previous) ||
+      compareVersions(candidate.version, previous.version) ||
+      previous.releaseDate - candidate.releaseDate ||
+      compareContextAndId(candidate, previous)) < 0) {
+      finalists.set(key, candidate);
+    }
   }
 
-  if (!eligible.length) {
+  const [selected] = [...finalists.values()].sort((a, b) => priority(a, b) || compareContextAndId(a, b));
+  if (!selected) {
     const requested = model ? ` for model "${model}"` : "";
     throw new Error(`No eligible model${requested} satisfies ${describeEligibility(input)}.`);
-  }
-
-  eligible.sort((a, b) => compareModelCandidates(a, b, intelligence ? activeBase : undefined, intelligence !== undefined));
-  const selected = eligible[0];
-  if (!selected) {
-    throw new Error(`No eligible model satisfies ${describeEligibility(input)}.`);
   }
 
   return { model: canonicalModel(selected.model), ...(thinking === undefined ? {} : { thinking }) };

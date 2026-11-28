@@ -132,6 +132,32 @@ describe("HelixEditor black-box word wrapping", () => {
 });
 
 describe("HelixEditor black-box edit commands", () => {
+  it("preserves long pastes through indent, unindent, and selection changes until submission", () => {
+    const { editor } = createEditor();
+    const first = "payload one\n".repeat(11);
+    const second = "payload two ".repeat(100);
+    editor.setText("head\nxy");
+    press(editor, `\x1b[200~${first}\x1b[201~`, "!", `\x1b[200~${second}\x1b[201~`, ".");
+    enterNormal(editor);
+
+    press(editor, "0", "l", "l", "w");
+    assert.equal(editor.getCursor().col, editor.getLines()[1].lastIndexOf("[paste"));
+    press(editor, "e");
+    assert.equal(editor.getCursor().col, editor.getLines()[1].length - 1);
+    press(editor, ">");
+    assert.equal(editor.getExpandedText(), `head\n  xy${first}!${second}.`);
+    press(editor, "\x1f"); // Ctrl+-: undo
+    assert.equal(editor.getExpandedText(), `head\nxy${first}!${second}.`);
+    press(editor, ">", "<", "0", "v", "l", "c", "Z");
+    assert.equal(editor.getExpandedText(), `head\nZ${first}!${second}.`);
+    enterNormal(editor);
+    press(editor, "0", "v", "l", "d"); // the inclusive endpoint is the first paste
+    let submitted: string | undefined;
+    editor.onSubmit = (text) => { submitted = text; };
+    press(editor, "\r");
+    assert.equal(submitted, `head\n!${second}.`);
+  });
+
   it("normal-mode d deletes one character, then printable input is ignored until insert mode", () => {
     const { editor } = createEditor({ rows: 20 });
     editor.setText("abc def ghi");
@@ -300,6 +326,22 @@ describe("HelixEditor black-box gw labels", () => {
 });
 
 describe("HelixEditor black-box Unicode deletion", () => {
+  it("edits inclusive selections without splitting a grapheme at either end", () => {
+    const { editor } = createEditor();
+    for (const { select, edit, expected } of [
+      { select: ["0", "v", "l"], edit: ["d"], expected: "b" },
+      { select: ["0", "l", "v", "h"], edit: ["d"], expected: "b" },
+      { select: ["0", "v", "l"], edit: ["a", "!"], expected: "a👩🏽‍💻!b" },
+    ]) {
+      editor.setText("a👩🏽‍💻b");
+      enterNormal(editor);
+      press(editor, ...select);
+      assert.doesNotMatch(editor.render(WRAP_WIDTH).join("\n"), /\p{Surrogate}/u);
+      press(editor, ...edit);
+      assert.equal(editor.getExpandedText(), expected);
+    }
+  });
+
   it("single delete removes one emoji grapheme and rewraps", () => {
     const { editor } = createEditor({ rows: 20 });
     editor.setText("alpha 🙂 beta gamma delta epsilon zeta");

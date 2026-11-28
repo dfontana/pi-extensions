@@ -15,6 +15,7 @@
 import { Type } from "@earendil-works/pi-ai";
 import type { TSchema } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { boundedExec, errorDetail, execFailure, previewOutput } from "../shared/bounded-exec.ts";
 import { compactRow, countLabel, oneLine, param, primary, summary } from "../shared/tool-row.ts";
 import { loadScopedTools, type ToolSpec } from "./config.ts";
 
@@ -58,8 +59,9 @@ function registerScopedTool(pi: ExtensionAPI, spec: ToolSpec) {
     parameters: Type.Object(properties),
     ...row,
     async execute(_id, params, signal, _onUpdate, ctx) {
-      const run = (args: string[]) =>
-        pi.exec("bash", args, {
+      const run = (args: string[], tail = false) =>
+        boundedExec("bash", args, {
+          tail,
           signal: signal ?? ctx.signal,
           timeout: (spec.timeout ?? DEFAULT_TIMEOUT_SECONDS) * 1000,
           cwd: ctx.cwd,
@@ -72,9 +74,9 @@ function registerScopedTool(pi: ExtensionAPI, spec: ToolSpec) {
         const value = String(raw);
         if (param.validationCmd) {
           const check = await run(["-c", param.validationCmd, "scoped-tools", value]);
-          if (check.code !== 0) {
-            const detail = (check.stderr || check.stdout).trim();
-            throw new Error(`Invalid value for parameter "${name}"${detail ? `: ${detail}` : ""}`);
+          const failure = execFailure(check);
+          if (failure) {
+            throw new Error(`Invalid value for parameter "${name}"${check.killed ? ` (${failure})` : ""}${errorDetail(check)}`);
           }
         }
         values[name.toUpperCase()] = value;
@@ -82,21 +84,20 @@ function registerScopedTool(pi: ExtensionAPI, spec: ToolSpec) {
 
       for (const [name, hidden] of Object.entries(spec.hiddenParameters)) {
         const result = await run(["-c", substitute(hidden.valueFromCmd, values)]);
-        if (result.code !== 0) {
-          const detail = (result.stderr || result.stdout).trim();
-          throw new Error(`Failed to resolve parameter "${name}"${detail ? `: ${detail}` : ""}`);
+        const failure = execFailure(result);
+        if (failure) {
+          throw new Error(`Failed to resolve parameter "${name}"${result.killed ? ` (${failure})` : ""}${errorDetail(result)}`);
         }
+        if (result.stdoutTruncated) throw new Error(`Failed to resolve parameter "${name}": output truncated`);
         values[name.toUpperCase()] = result.stdout.trimEnd();
       }
 
-      const result = await run(["-c", substitute(spec.commandTemplate, values)]);
-      if (result.code !== 0) {
-        const detail = (result.stderr || result.stdout).trim();
-        if (result.killed) throw new Error(`Command timed out or was aborted${detail ? `: ${detail}` : ""}`);
-        throw new Error(`Command failed (exit ${result.code})${detail ? `: ${detail}` : ""}`);
-      }
+      const result = await run(["-c", substitute(spec.commandTemplate, values)], true);
+      const failure = execFailure(result);
+      if (failure) throw new Error(`Command ${failure}${errorDetail(result)}`);
       let text = result.stdout.trimEnd();
       if (result.stderr.trim()) text += `${text ? "\n" : ""}[stderr]\n${result.stderr.trimEnd()}`;
+      text = previewOutput(text, result.stdoutTruncated || result.stderrTruncated);
       return {
         content: [{ type: "text" as const, text: text || "(no output)" }],
         details: { lines: text ? text.split("\n").length : 0 },

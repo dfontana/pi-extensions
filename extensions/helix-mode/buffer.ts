@@ -164,27 +164,6 @@ export function selectionRange(
   return a <= h ? { start: a, end: h } : { start: h, end: a };
 }
 
-/**
- * Extract the selected text from `text` given a {start, end} range (inclusive).
- */
-export function extractSelection(text: string, start: number, end: number): string {
-  return text.slice(start, end + 1);
-}
-
-/**
- * Delete the selected range from `text` (inclusive).
- * Returns { newText, cursorOffset } where cursorOffset is the position
- * the cursor should be placed after deletion.
- */
-export function deleteRange(
-  text: string,
-  start: number,
-  end: number,
-): { newText: string; cursorOffset: number } {
-  const newText = text.slice(0, start) + text.slice(end + 1);
-  return { newText, cursorOffset: Math.min(start, newText.length) };
-}
-
 // ─── Word-wrap layout ───────────────────────────────────────────────────────
 
 export interface VisualChunk {

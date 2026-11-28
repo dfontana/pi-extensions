@@ -23,7 +23,7 @@
 
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
-import { isToolRowSelected, toolRowExpanded, toolRowRendered, trackToolRow } from "./tool-focus.ts";
+import { isToolRowSelected, toolRowExpanded, toolRowFocus, toolRowRendered, type ToolRowFocus } from "./tool-focus.ts";
 import { formatTokens } from "./usage-helpers.ts";
 
 export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -169,19 +169,19 @@ function collapsedLine({ before, tail, after }: TitleLine, width: number): strin
 /** Title line: truncated with "..." when collapsed, wrapped when expanded. */
 class CompactTitle implements Component {
   private build: () => TitleLine = () => ({ before: "", after: "", animate: false });
-  private expanded = false;
   private id: string | undefined;
+  private row: ToolRowFocus = {};
   private invalidateRow: () => void = () => {};
   private tick: ReturnType<typeof setTimeout> | undefined;
 
   update(
-    expanded: boolean,
     id: string | undefined,
+    row: ToolRowFocus,
     invalidateRow: () => void,
     build: () => TitleLine,
   ): void {
-    this.expanded = expanded;
     this.id = id;
+    this.row = row;
     this.invalidateRow = invalidateRow;
     this.build = build;
   }
@@ -199,11 +199,11 @@ class CompactTitle implements Component {
       this.tick.unref?.();
     }
     const safeWidth = Math.max(1, width);
-    const lines = this.expanded
+    const lines = (this.row.override ?? this.row.hostExpanded)
       ? wrapTextWithAnsi(joinTitle(title.before, title.tail && title.tail.style(title.tail.tail), title.after), safeWidth)
       : [collapsedLine(title, safeWidth)];
     // Added after wrapping/truncation so the invisible probe marker never affects layout.
-    const probe = toolRowRendered(this.id, safeWidth);
+    const probe = toolRowRendered(this.id, this.row, safeWidth, this.invalidateRow);
     if (probe && lines.length > 0) lines[0] = probe + lines[0];
     return lines;
   }
@@ -253,12 +253,13 @@ export function compactRow<Args, Details = unknown>(spec: CompactRowSpec<Args, D
       const row = rowState<Details>(context.state);
       const title = context.lastComponent instanceof CompactTitle ? context.lastComponent : new CompactTitle();
       const { isPartial, isError, toolCallId: id } = context;
-      if (id !== undefined) trackToolRow(id, context.invalidate);
+      const focus = toolRowFocus(context.state);
+      toolRowExpanded(context.state, context.expanded);
       // Args may still be streaming (partial or `{}`) when the row first draws.
       const current = (args ?? {}) as Args;
-      title.update(toolRowExpanded(id, context.expanded), id, context.invalidate, () => {
+      title.update(id, focus, context.invalidate, () => {
         const status = resolveStatus({ isPartial, isError }, row.details);
-        const name = (isToolRowSelected(id) ? `${theme.fg("accent", "▶")} ` : "") + theme.fg("toolTitle", theme.bold(spec.name));
+        const name = (isToolRowSelected(focus) ? `${theme.fg("accent", "▶")} ` : "") + theme.fg("toolTitle", theme.bold(spec.name));
         // The title is built inside render(), outside pi's renderer guard, so a
         // throwing formatter must degrade to the bare name rather than crash the TUI.
         let segments: Segment[];
@@ -285,8 +286,7 @@ export function compactRow<Args, Details = unknown>(spec: CompactRowSpec<Args, D
       const row = rowState<Details>(context.state);
       const parsed = parse(result);
       if (parsed !== undefined) row.details = parsed;
-      if (context.toolCallId !== undefined) trackToolRow(context.toolCallId, context.invalidate);
-      if (!toolRowExpanded(context.toolCallId, expanded)) return EMPTY;
+      if (!toolRowExpanded(context.state, expanded)) return EMPTY;
 
       const status = resolveStatus({ isPartial, isError: context.isError }, row.details);
       const custom = spec.body?.({

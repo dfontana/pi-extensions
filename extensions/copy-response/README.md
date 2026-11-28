@@ -6,8 +6,9 @@ formatting when pasted elsewhere.
 
 ## Usage
 
-Run `/cp` after a response. If the response contains no fenced code blocks, the
-whole response is copied immediately. Otherwise a picker offers:
+Run `/cp` in the terminal UI to copy from the active session branch. If the
+response contains no fenced code blocks, the whole response is copied
+immediately. Otherwise a picker offers:
 
 - **Entire response**
 - **Block N · `<lang>` · `<n>` lines** — one entry per fenced code block

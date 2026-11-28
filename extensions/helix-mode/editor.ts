@@ -27,7 +27,6 @@ import {
   offsetToLineColFromLines,
   findMatches,
   wrapWordBoundary,
-  deleteRange,
   indentLines,
   unindentLines,
   nextWordStart,
@@ -39,12 +38,8 @@ import {
   selectionFromCursor,
   makeSelection,
   normalizeRange,
-  selectionStart,
-  selectionEnd,
   selectionCharCount,
   selectionLineRange,
-  selectionText,
-  getSelectionInfo,
 } from "./selection.js";
 import {
   buildLabelMap,
@@ -54,7 +49,7 @@ import {
 } from "./label-overlay.js";
 import type { LabelMap } from "./label-overlay.js";
 import { copyToClipboard } from "@earendil-works/pi-coding-agent";
-import { attachToolFocus, clearToolSelection, moveToolSelection, toggleSelectedTool } from "../shared/tool-focus.ts";
+import { clearToolSelection, moveToolSelection, toggleSelectedTool } from "../shared/tool-focus.ts";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -118,7 +113,6 @@ export class HelixEditor extends CustomEditor {
   constructor(tui: TUI, theme: EditorTheme, getTheme: () => Theme, keybindings: KeybindingsManager) {
     super(tui, theme, keybindings);
     this.getTheme = getTheme;
-    attachToolFocus(tui);
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -180,9 +174,9 @@ export class HelixEditor extends CustomEditor {
     // Selection highlight — applied before the mode label, preserves CURSOR_MARKER
     if (this.mode === "select" && this.selection && !this.labelMode) {
       const logicalLines = this.getLines();
-      const { start, end } = normalizeRange(logicalLines, this.selection);
+      const { start, end } = this.selectionBounds(this.getText(), logicalLines, this.selection);
       const spans = computeSelectionSpans(
-        logicalLines, start, end, width, 1, this.getPaddingX(),
+        logicalLines, start, end - 1, width, 1, this.getPaddingX(),
         this.getScrollOffset(), this.getMaxVisibleLines(),
       );
       lines = applySelectionHighlight(lines, spans);
@@ -396,24 +390,13 @@ export class HelixEditor extends CustomEditor {
     }
 
     // ── Mode entry ────────────────────────────────────────────────────────
-    if (data === "i") {
+    if (data === "i" || data === "a") {
       if (this.selection) {
-        const start = selectionStart(this.selection);
-        this.navigateTo(start.line, start.col);
-      }
-      this.enterInsert();
-      this.tui.requestRender();
-      return;
-    }
-    if (data === "a") {
-      if (this.selection) {
-        const end = selectionEnd(this.selection);
-        const text = this.getText();
         const lines = this.getLines();
-        const endOffset = lineColToOffset(lines, end.line, end.col);
-        const afterEnd = offsetToLineColFromLines(lines, Math.min(endOffset + 1, text.length));
-        this.navigateTo(afterEnd.line, afterEnd.col);
-      } else {
+        const { start, end } = this.selectionBounds(this.getText(), lines, this.selection);
+        const target = offsetToLineColFromLines(lines, data === "i" ? start : end);
+        this.navigateTo(target.line, target.col);
+      } else if (data === "a") {
         super.handleInput(SEQ.right);
       }
       this.enterInsert();
@@ -505,7 +488,7 @@ export class HelixEditor extends CustomEditor {
     const text = this.getText();
     const lines = this.getLines();
     const { line, col } = this.getCursor();
-    const offset = lineColToOffset(lines, line, col);
+    const offset = this.forwardWordOffset(lines, line, col);
     const next = nextWordStart(text, offset);
     const target = offsetToLineColFromLines(lines, next);
     this.navigateTo(target.line, target.col);
@@ -527,68 +510,71 @@ export class HelixEditor extends CustomEditor {
     const text = this.getText();
     const lines = this.getLines();
     const { line, col } = this.getCursor();
-    const offset = lineColToOffset(lines, line, col);
+    const offset = this.forwardWordOffset(lines, line, col);
     const end = nextWordEnd(text, offset);
     const target = offsetToLineColFromLines(lines, end);
     this.navigateTo(target.line, target.col);
     this.syncSelectionHead();
   }
 
-  // ══════════════════════════════════════════════════════════════════════════
-  // 3d. navigateTo — move cursor to {line, col} (logical line/col semantics)
-  //
-  // Semantics:
-  //   - `line`  is a 0-based index into getLines() (logical lines separated by \n).
-  //   - `col`   is a 0-based character offset within that logical line.
-  //   - Out-of-range values are clamped by setCursorPosition(), so callers need
-  //     not clamp themselves (offsetToLineCol already does anyway).
-  //
-  // Implementation — direct cursor placement (O(1)):
-  //   navigateTo delegates to setCursorPosition(), which sets the editor's
-  //   logical cursor coordinates in one shot. This replaces the previous
-  //   O(|lineDelta| + targetCol) loop of synthetic key events (Ctrl+A/E +
-  //   Left/Right via handleInput), which was noticeably laggy on long prompts
-  //   for jumps like gg/ge/gw and n/N search navigation.
-  //
-  //   Note we use logical line/col directly rather than the editor's private
-  //   moveCursor(), because moveCursor() is single-step and operates on VISUAL
-  //   lines — looping it would reintroduce the O(distance) cost and the
-  //   visual-vs-logical line mismatch (a logical line wider than the terminal
-  //   spans multiple visual lines).
-  // ══════════════════════════════════════════════════════════════════════════
-
-  private navigateTo(targetLine: number, targetCol: number): void {
-    this.setCursorPosition(targetLine, targetCol);
-    this.syncSelectionHead();
-    this.tui.requestRender();
+  private forwardWordOffset(lines: string[], line: number, col: number): number {
+    // Start after the current grapheme's interior (including collapsed pastes).
+    const { end } = this.graphemeBounds(lines[line] ?? "", col, col);
+    return lineColToOffset(lines, line, Math.max(col, end - 1));
   }
 
-  /**
-   * Place the cursor at a logical (line, col) in O(1).
-   *
-   * ⚠️  PRIVATE-API DEPENDENCY — may break on pi upgrades.
-   *   This reaches into CustomEditor's internal `state` ({ lines, cursorLine,
-   *   cursorCol }) and its private `setCursorCol()` — the same fields the
-   *   editor's own private `moveCursor()` mutates. None of this is part of pi's
-   *   public API. All such access is isolated in this single method so the
-   *   implementation can be swapped (e.g. for a future public setCursor(), or
-   *   back to the synthetic-key fallback) without touching any caller.
-   *
-   * Scroll is deliberately left alone: the base render() clamps scrollOffset to
-   * keep the cursor visible on the next frame, so no manual scroll handling is
-   * needed here.
-   */
-  private setCursorPosition(targetLine: number, targetCol: number): void {
-    const internals = this as unknown as {
-      state: { lines: string[]; cursorLine: number; cursorCol: number };
+  // ─── Pi editor internals ─────────────────────────────────────────────────
+
+  // Pi has no public logical cursor setter or draft-edit API that preserves pastes.
+  private get editorInternals() {
+    return this as unknown as {
+      state: { lines: string[]; cursorLine: number };
       setCursorCol(col: number): void;
+      segment(text: string, mode: "grapheme"): Iterable<{ index: number; segment: string }>;
+      cancelAutocomplete(): void;
+      exitHistoryBrowsing(): void;
+      lastAction: null;
+      pushUndoSnapshot(): void;
+      setTextInternal(text: string): void;
     };
-    const lines = internals.state.lines;
+  }
+
+  private editDraft(text: string): void {
+    if (text === this.getText()) return;
+    const editor = this.editorInternals;
+    editor.cancelAutocomplete();
+    editor.lastAction = null;
+    editor.exitHistoryBrowsing();
+    editor.pushUndoSnapshot();
+    // Unlike public setText(), this keeps Pi's collapsed paste payloads intact.
+    editor.setTextInternal(text);
+  }
+
+  /** Convert inclusive cursor positions to a half-open range of whole graphemes or paste markers. */
+  private selectionBounds(text: string, lines: string[], selection: SelectionState) {
+    const { start, end } = normalizeRange(lines, selection);
+    return this.graphemeBounds(text, start, end);
+  }
+
+  private graphemeBounds(text: string, start: number, end: number) {
+    for (const { index, segment } of this.editorInternals.segment(text, "grapheme")) {
+      const limit = index + segment.length;
+      if (index <= start && start < limit) start = index;
+      if (end < limit) return { start, end: limit };
+    }
+    return { start, end }; // Inclusive cursor at EOF selects no additional text.
+  }
+
+  private navigateTo(targetLine: number, targetCol: number): void {
+    const editor = this.editorInternals;
+    const lines = editor.state.lines;
     const line = Math.max(0, Math.min(targetLine, lines.length - 1));
-    const lineLen = (lines[line] ?? "").length;
-    const col = Math.max(0, Math.min(targetCol, lineLen));
-    internals.state.cursorLine = line;
-    internals.setCursorCol(col);
+    const text = lines[line] ?? "";
+    const col = Math.max(0, Math.min(targetCol, text.length));
+    editor.state.cursorLine = line;
+    editor.setCursorCol(col > 0 && col < text.length ? this.graphemeBounds(text, col, col).start : col);
+    this.syncSelectionHead();
+    this.tui.requestRender();
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -622,24 +608,18 @@ export class HelixEditor extends CustomEditor {
   // ══════════════════════════════════════════════════════════════════════════
 
   private actionDelete(): void {
-    const text = this.getText();
-    const lines = this.getLines();
-    const info = this.selection ? getSelectionInfo(lines, this.selection) : null;
-    if (!info?.isNonEmpty) {
-      // No selection or zero-width selection: delete char under cursor
+    if (this.selection) {
+      const text = this.getText();
+      const { start, end } = this.selectionBounds(text, this.getLines(), this.selection);
+      const newText = text.slice(0, start) + text.slice(end);
+      this.editDraft(newText);
+      const target = offsetToLineCol(newText, start);
+      this.enterNormal();
+      this.navigateTo(target.line, target.col);
+    } else {
       super.handleInput(SEQ.deleteForward);
-      this.selection = null;
-      this.mode = "normal";
       this.tui.requestRender();
-      return;
     }
-    const { start, end } = info;
-    const { newText, cursorOffset } = deleteRange(text, start, end);
-    const target = offsetToLineCol(newText, cursorOffset);
-    this.setText(newText);
-    this.navigateTo(target.line, target.col);
-    this.selection = null;
-    this.mode = "normal";
   }
 
   private actionChange(): void {
@@ -649,13 +629,13 @@ export class HelixEditor extends CustomEditor {
   }
 
   private async actionYank(): Promise<void> {
-    const text = this.getText();
+    if (!this.selection) return;
     const lines = this.getLines();
-    const info = this.selection ? getSelectionInfo(lines, this.selection) : null;
-
-    if (!info?.isNonEmpty) return;
-
-    const selectedText = selectionText(text, { start: info.start, end: info.end });
+    const range = normalizeRange(lines, this.selection);
+    if (range.start === range.end) return;
+    const text = this.getText();
+    const { start, end } = this.graphemeBounds(text, range.start, range.end);
+    const selectedText = text.slice(start, end);
 
     try {
       await copyToClipboard(selectedText);
@@ -712,8 +692,7 @@ export class HelixEditor extends CustomEditor {
       ? indentLines(lines, firstLine, lastLine, 2)
       : unindentLines(lines, firstLine, lastLine, 2);
 
-    const newText = newLines.join("\n");
-    this.setText(newText);
+    this.editDraft(newLines.join("\n"));
     // Restore cursor to same logical position (adjusted for indent delta)
     const newCursorLine = cursor.line;
     const indentDelta = indent ? 2 : -Math.min(2, lines[cursor.line]?.match(/^ */)?.[0].length ?? 0);
@@ -736,9 +715,7 @@ export class HelixEditor extends CustomEditor {
     let searchStart = 0;
     let searchEnd = text.length;
     if (this.selection) {
-      const { start, end } = normalizeRange(lines, this.selection);
-      searchStart = start;
-      searchEnd = end + 1;   // exclusive for text.slice
+      ({ start: searchStart, end: searchEnd } = this.selectionBounds(text, lines, this.selection));
     }
 
     const regionText = text.slice(searchStart, searchEnd);
@@ -774,7 +751,8 @@ export class HelixEditor extends CustomEditor {
 
     let selectedText: string;
     if (this.selection) {
-      selectedText = selectionText(text, lines, this.selection);
+      const { start, end } = this.selectionBounds(text, lines, this.selection);
+      selectedText = text.slice(start, end);
     } else {
       // No selection: use word under cursor via prevWordStart / nextWordEnd
       const offset = lineColToOffset(lines, cursor.line, cursor.col);

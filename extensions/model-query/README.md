@@ -32,8 +32,10 @@ active model. `same` stays at the active tier and prefers a distinct base model 
 base. `lower` requires a recognized active tier and prefers a lower tier, then an equal-tier peer, then the
 active model; it never selects a higher tier. Tiers are inferred from IDs only: Astra > Opus/Sol > Sonnet/Terra/GLM >
 Luna > Mini/Haiku/Nano. Direct native or
-subscription routes always beat known aggregators regardless of tier; version/release date, context window, and canonical ID provide
-stable tie-breakers. `excludeCurrentVendor` infers vendors from model IDs (Claude/Anthropic, GPT/OpenAI,
+subscription routes always beat known aggregators regardless of tier. After route, tier, and peer preferences,
+newer versions and release dates win only within a known vendor, model family, and serving route.
+Among the remaining candidates, larger context windows win, then lexicographically smaller canonical IDs.
+`excludeCurrentVendor` infers vendors from model IDs (Claude/Anthropic, GPT/OpenAI,
 Gemini/Google, and Llama/Meta); unknown active vendors fail safely rather than guessing.
 
 The resolver implementation in [`query.ts`](./query.ts) is pure and is shared by the review-model selector

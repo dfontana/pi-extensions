@@ -1,23 +1,17 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { ExecResult } from "@earendil-works/pi-coding-agent";
-import { KittyBackend, ZellijBackend, detectBackend, type Run } from "./backends.ts";
+import type { CapturedResult, Run } from "../shared/bounded-exec.ts";
+import { KittyBackend, ZellijBackend, detectBackend } from "./backends.ts";
 
 describe("pane-control backends", () => {
   interface Call { cmd: string; args: string[] }
 
-  function fakeRun(script: (call: Call) => Partial<ExecResult> | undefined = () => ({})) {
+  function fakeRun(script: (call: Call) => Partial<CapturedResult> | undefined = () => ({})) {
     const calls: Call[] = [];
     const run: Run = async (cmd, args) => {
       const call = { cmd, args };
       calls.push(call);
-      const result = script(call) ?? {};
-      return {
-        stdout: result.stdout ?? "",
-        stderr: result.stderr ?? "",
-        code: result.code ?? 0,
-        killed: false,
-      };
+      return { stdout: "", stderr: "", code: 0, killed: false, ...script(call) };
     };
     return { calls, run };
   }
@@ -182,6 +176,26 @@ describe("pane-control backends", () => {
     assert.equal(result.backend, undefined);
     assert.ok("reason" in result);
     assert.match(result.reason, /kitten @ ls` did not respond/);
+  });
+
+  test("rejects killed code-0 probes and pane operations on both backends", async () => {
+    const { run } = fakeRun(() => ({ stdout: "[]", code: 0, killed: true }));
+    for (const [Backend, id] of [[KittyBackend, "1"], [ZellijBackend, "terminal_1"]] as const) {
+      const backend = new Backend(run);
+      assert.equal(await backend.probe(), false);
+      await assert.rejects(backend.close(id), /timed out or was aborted/);
+    }
+  });
+
+  test("rejects incomplete pane ids and listings even when the retained portion is valid", async () => {
+    for (const [Backend, id] of [[KittyBackend, "1"], [ZellijBackend, "terminal_1"]] as const) {
+      const backend = new Backend(fakeRun(({ args }) => ({
+        stdout: args.includes("launch") || args.includes("new-pane") ? id : "[]",
+        stdoutTruncated: true,
+      })).run);
+      await assert.rejects(backend.open({ direction: "right" }), /output truncated/);
+      await assert.rejects(backend.list(), /output truncated/);
+    }
   });
 
   test("reports why no backend is available", async () => {

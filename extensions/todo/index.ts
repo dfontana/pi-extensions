@@ -2,9 +2,8 @@
  * todo — a minimal session-backed task list for the agent.
  *
  * - One `todo` tool creates and updates tasks in a single call.
- * - State lives only in the session: every tool result carries a snapshot in
- *   `details`, and `/todo` commands append a `todo` custom entry. The latest
- *   snapshot on the active branch wins, so resume, /tree, and fork just work.
+ * - Mutations append a `todo` custom entry, even for nested calls with no tool
+ *   result in the session. State follows the active branch.
  * - A widget above the editor shows up to 10 tasks; a list whose tasks are
  *   all completed clears itself when the user sends the next prompt.
  * - While open tasks exist and the tool has gone unused for a few turns, one
@@ -12,7 +11,7 @@
  */
 
 import { StringEnum, Type } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { compactRow, SPINNER_FRAMES, summary } from "../shared/tool-row.ts";
 
@@ -57,17 +56,20 @@ function isState(value: unknown): value is TodoState {
   return !!v && Array.isArray(v.tasks) && typeof v.nextId === "number";
 }
 
-/** Latest snapshot on the active branch, from tool results or command entries. */
-export function stateFromBranch(entries: readonly any[]): TodoState {
+/** Latest snapshot on the active branch, including legacy tool results. */
+export function stateFromBranch(entries: readonly SessionEntry[]): TodoState {
   let state = empty();
   for (const entry of entries) {
     let snapshot: unknown;
-    if (entry.type === "message" && entry.message?.role === "toolResult" && entry.message.toolName === NAME) {
-      snapshot = entry.message.details;
-    } else if (entry.type === "custom" && entry.customType === NAME) {
+    if (entry.type === "custom" && entry.customType === NAME) {
       snapshot = entry.data;
+    } else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === NAME) {
+      snapshot = entry.message.details;
     }
-    if (isState(snapshot)) state = snapshot;
+    // New results are for rendering; they may be written after a newer mutation.
+    if (isState(snapshot) && !("displayOnly" in snapshot)) {
+      state = { tasks: snapshot.tasks, nextId: Math.max(state.nextId, snapshot.nextId) };
+    }
   }
   return state;
 }
@@ -82,12 +84,14 @@ export function applyOps(state: TodoState, params: TodoParams): TodoState {
     tasks.push({ id: nextId++, subject, ...(c.description ? { description: c.description } : {}), status: "pending" });
   }
   const deleted = new Set<number>();
+  let updated = false;
   for (const u of params.update ?? []) {
     const task = tasks.find((t) => t.id === u.id);
     if (!task || deleted.has(u.id)) {
       if (u.status === "completed" && u.subject === undefined && u.description === undefined) continue;
       throw new Error(`update: task #${u.id} not found`);
     }
+    updated = true;
     if (u.subject !== undefined) {
       if (!u.subject.trim()) throw new Error(`update: subject for #${u.id} must not be empty`);
       task.subject = u.subject.trim();
@@ -99,6 +103,7 @@ export function applyOps(state: TodoState, params: TodoParams): TodoState {
     if (u.status === "deleted") deleted.add(u.id);
     else if (u.status) task.status = u.status;
   }
+  if (!updated && nextId === state.nextId) return state;
   return { tasks: tasks.filter((t) => !deleted.has(t.id)), nextId };
 }
 
@@ -218,10 +223,9 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.setWidget(NAME, (tui, theme) => new TodoWidget(tui, theme, () => state), { placement: "aboveEditor" });
   }
 
-  /** Commit a user-initiated change as a session entry. */
   function commit(next: TodoState, ctx: ExtensionContext) {
+    pi.appendEntry<TodoState>(NAME, next);
     state = next;
-    pi.appendEntry<TodoState>(NAME, state);
     show(ctx);
   }
 
@@ -239,7 +243,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (_event, ctx) => {
-    if (allDone(state)) commit(empty(), ctx);
+    if (allDone(state)) commit({ ...state, tasks: [] }, ctx);
   });
 
   pi.on("turn_start", async () => {
@@ -302,9 +306,9 @@ Creates apply before updates. A completion-only update to a missing id is ignore
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       turnsSinceUse = 0;
       reminded = false;
-      state = applyOps(state, params as TodoParams);
-      show(ctx);
-      return { content: [{ type: "text", text: formatList(state) }], details: state };
+      const next = applyOps(state, params as TodoParams);
+      if (next !== state) commit(next, ctx);
+      return { content: [{ type: "text", text: formatList(state) }], details: { ...state, displayOnly: true } };
     },
   });
 
@@ -323,12 +327,12 @@ Creates apply before updates. A completion-only update to a missing id is ignore
       const sub = args.trim();
       if (sub === "clear") {
         const n = state.tasks.length;
-        commit(empty(), ctx);
+        commit({ ...state, tasks: [] }, ctx);
         ctx.ui.notify(`Removed ${n} task${n === 1 ? "" : "s"}`, "info");
       } else if (sub === "completed") {
         const remaining = state.tasks.filter((t) => t.status !== "completed");
         const n = state.tasks.length - remaining.length;
-        commit(remaining.length ? { ...state, tasks: remaining } : empty(), ctx);
+        commit({ ...state, tasks: remaining }, ctx);
         ctx.ui.notify(`Removed ${n} completed task${n === 1 ? "" : "s"}`, "info");
       } else {
         ctx.ui.notify("Usage: /todo clear | /todo completed", "warning");

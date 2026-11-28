@@ -25,4 +25,4 @@ None.
 
 ## Storage
 
-State follows the active session branch: each `todo` tool result stores a snapshot in its `details`, and `/todo` commands and auto-clear append a `todo` custom entry. On session start and `/tree` navigation the latest snapshot on the branch is restored, so resume, fork, and tree navigation show the list as it was at that point. Nothing is written outside the session.
+Task changes append a `todo` custom session entry, including changes made by nested tool calls. On session start and `/tree` navigation, the latest snapshot on the active branch is restored. Older sessions' tool-result snapshots are still read. Clearing the list does not reuse IDs on that branch. Nothing is written outside the session.

@@ -112,7 +112,7 @@ function compactWithStockBody(name: string, stock: Renderers, title: Title<any>)
     renderResult(result, options, theme, context) {
       const state = own(context.state);
       // Once live, keep feeding the stock renderer so it can settle (bash stops its timer).
-      if (toolRowExpanded(context.toolCallId, options.expanded)) state.live = true;
+      if (toolRowExpanded(context.state, options.expanded)) state.live = true;
       if (state.live || (!options.isPartial && !state.settled)) {
         state.result = attempt(() =>
           stock.renderResult(result, { ...options, expanded: true }, theme, { ...context, expanded: true, lastComponent: state.result }),

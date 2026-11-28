@@ -13,7 +13,7 @@ import { buildCopyOptions } from "./blocks.ts";
 
 /** Concatenated text of the most recent assistant message, or null if none. */
 function lastAssistantText(ctx: ExtensionCommandContext): string | null {
-  const entries = ctx.sessionManager.getEntries();
+  const entries = ctx.sessionManager.getBranch();
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
     if (entry.type !== "message" || entry.message.role !== "assistant") continue;
@@ -30,10 +30,14 @@ function lastAssistantText(ctx: ExtensionCommandContext): string | null {
   return null;
 }
 
-export default function (pi: ExtensionAPI): void {
+export default function (pi: ExtensionAPI, writeClipboard = copyToClipboard): void {
   pi.registerCommand("cp", {
     description: "Copy the last response or a code block, with whitespace normalized",
     handler: async (_args, ctx) => {
+      if (ctx.mode !== "tui") {
+        ctx.ui.notify("Clipboard copy is only available in the terminal UI", "warning");
+        return;
+      }
       const text = lastAssistantText(ctx);
       if (text === null || text.trim() === "") {
         ctx.ui.notify("No assistant response to copy", "warning");
@@ -60,7 +64,7 @@ export default function (pi: ExtensionAPI): void {
         return;
       }
 
-      await copyToClipboard(chosen.content);
+      await writeClipboard(chosen.content);
       const n = chosen.lineCount;
       ctx.ui.notify(`Copied ${n} line${n === 1 ? "" : "s"} to clipboard`, "info");
     },

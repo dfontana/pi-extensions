@@ -58,7 +58,7 @@ export function rankModel(model: Model<Api>): RankedModel | undefined {
 }
 
 function selectedModel(canonical: string, available: readonly Model<Api>[]): Model<Api> {
-  const match = available.find((model) => canonicalModel(model).toLowerCase() === canonical.toLowerCase());
+  const match = available.find((model) => canonicalModel(model) === canonical);
   if (!match) throw new Error(`Resolved review model "${canonical}" disappeared from the registry snapshot.`);
   return match;
 }

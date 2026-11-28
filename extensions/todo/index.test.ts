@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import todo, { MAX_VISIBLE, REMINDER, REMINDER_TURNS, type TodoState } from "./index.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
@@ -11,12 +11,18 @@ const theme = {
   strikethrough: (text: string) => `~${text}~`,
 };
 
-/** A fake host that persists tool results and custom entries on one branch, like pi's session. */
-function host() {
+function appendResult(session: SessionManager, details: TodoState) {
+  return session.appendMessage({
+    role: "toolResult", toolName: "todo", toolCallId: "call", content: [], isError: false, timestamp: Date.now(),
+    details: { ...details, tasks: details.tasks.map((task) => ({ ...task })) },
+  });
+}
+
+/** Nested calls don't append their own tool result message in Pi. */
+function host(session = SessionManager.inMemory()) {
   const handlers = new Map<string, Handler>();
   const commands = new Map<string, any>();
   let tool: any;
-  const branch: any[] = [];
   const notes: string[] = [];
   let widget: ((tui: any, theme: any) => any) | undefined;
 
@@ -24,13 +30,13 @@ function host() {
     on: (event: string, handler: Handler) => handlers.set(event, handler),
     registerTool: (def: any) => (tool = def),
     registerCommand: (name: string, def: any) => commands.set(name, def),
-    appendEntry: (customType: string, data: unknown) => branch.push({ type: "custom", customType, data }),
+    appendEntry: (customType: string, data: unknown) => session.appendCustomEntry(customType, data),
   } as unknown as ExtensionAPI;
   todo(pi);
 
   const ctx = {
     mode: "tui",
-    sessionManager: { getBranch: () => branch },
+    sessionManager: session,
     ui: {
       setWidget: (_key: string, factory: any) => (widget = factory),
       notify: (msg: string) => notes.push(msg),
@@ -40,13 +46,11 @@ function host() {
   const fire = (event: string, payload: any = {}) => handlers.get(event)?.({ type: event, ...payload }, ctx);
 
   return {
-    branch,
+    session,
     notes,
     fire,
-    async call(params: any) {
-      const result = await tool.execute("id", params, undefined, undefined, ctx);
-      branch.push({ type: "message", message: { role: "toolResult", toolName: "todo", details: result.details } });
-      return result as { content: { text: string }[]; details: TodoState };
+    async call(params: any): Promise<{ content: { text: string }[]; details: TodoState }> {
+      return tool.execute("id", params, undefined, undefined, ctx);
     },
     command: (args: string) => commands.get("todo").handler(args, ctx),
     completions: (prefix: string) => commands.get("todo").getArgumentCompletions(prefix),
@@ -87,20 +91,21 @@ describe("todo", () => {
   });
 
   for (const removal of ["auto-clear", "clear", "completed"] as const) {
-    test(`accepts repeated completion after ${removal} without changing the list`, async () => {
+    test(`does not reuse an ID or complete its replacement after ${removal}`, async () => {
       const h = host();
       await h.call({ create: [{ subject: "A" }] });
       await h.call({ update: [{ id: 1, status: "completed" }] });
       if (removal === "auto-clear") await h.fire("before_agent_start");
-      else {
-        if (removal === "completed") await h.call({ create: [{ subject: "Still open" }] });
-        await h.command(removal);
-      }
+      else await h.command(removal);
 
-      const before = await h.call({});
+      await h.fire("session_start", { reason: "resume" });
+      assert.equal((await h.call({})).content[0].text, "No tasks.");
+      await h.call({ create: [{ subject: "Replacement" }] });
+      const leaf = h.session.getLeafId();
       const after = await h.call({ update: [{ id: 1, status: "completed" }, { id: 1, status: "completed" }] });
-      assert.deepEqual(after, before);
-      assert.deepEqual(await h.call({}), before);
+      assert.equal(after.content[0].text, "#2 [pending] Replacement");
+      await h.call({});
+      assert.equal(h.session.getLeafId(), leaf, "ignored completions and reads do not persist a snapshot");
     });
   }
 
@@ -117,7 +122,6 @@ describe("todo", () => {
         { id: 99, status: "completed" },
       ],
     });
-    assert.deepEqual(result.details, { tasks: [{ id: 2, subject: "Ship B", status: "in_progress" }], nextId: 3 });
     assert.equal(result.content[0].text, "#2 [in_progress] Ship B");
   });
 
@@ -142,37 +146,49 @@ describe("todo", () => {
       const h = host();
       await h.call({ create: [{ subject: "A" }] });
       await assert.rejects(h.call({ create: [{ subject: "B" }], ...params }));
-      const after = await h.call({});
-      assert.deepEqual(statuses(after.details), ["1:pending"]);
+      assert.deepEqual(statuses((await h.call({})).details), ["1:pending"]);
+      await h.fire("session_start", { reason: "resume" });
+      assert.deepEqual(statuses((await h.call({})).details), ["1:pending"]);
     });
   }
 
-  test("restores the latest snapshot from the active branch, including command entries", async () => {
+  test("restores nested mutations and legacy results on the active branch", async () => {
     const h = host();
-    await h.call({ create: [{ subject: "A" }, { subject: "B" }] });
+    const legacy = appendResult(h.session, { tasks: [{ id: 1, subject: "A", status: "pending" }], nextId: 2 });
+    await h.fire("session_start", { reason: "resume" });
+    await h.call({ create: [{ subject: "B" }] });
     await h.call({ update: [{ id: 1, status: "completed" }] });
-    await h.command("completed");
 
-    const fresh = host();
-    fresh.branch.push(...h.branch);
+    const fresh = host(h.session);
     await fresh.fire("session_start", { reason: "resume" });
-    assert.deepEqual(statuses((await fresh.call({})).details), ["2:pending"]);
+    assert.deepEqual(statuses((await fresh.call({})).details), ["1:completed", "2:pending"]);
 
-    // Navigating to an earlier point restores that point's state.
-    fresh.branch.splice(1);
+    h.session.branch(legacy);
     await fresh.fire("session_tree");
-    assert.deepEqual(statuses((await fresh.call({})).details), ["1:pending", "2:pending"]);
+    assert.deepEqual(statuses((await fresh.call({})).details), ["1:pending"]);
+  });
+
+  test("restores a legacy clear without reusing IDs", async () => {
+    const h = host();
+    appendResult(h.session, { tasks: [{ id: 1, subject: "A", status: "completed" }], nextId: 2 });
+    h.session.appendCustomEntry("todo", { tasks: [], nextId: 1 });
+    await h.fire("session_start", { reason: "resume" });
+    assert.equal((await h.call({})).content[0].text, "No tasks.");
+    assert.equal((await h.call({ create: [{ subject: "B" }] })).content[0].text, "#2 [pending] B");
   });
 
   test("/todo clear and /todo completed persist entries and report counts", async () => {
     const h = host();
     await h.call({ create: [{ subject: "A" }, { subject: "B" }, { subject: "C" }] });
-    await h.call({ update: [{ id: 1, status: "completed" }, { id: 2, status: "completed" }] });
+    const result = await h.call({ update: [{ id: 1, status: "completed" }, { id: 2, status: "completed" }] });
 
     await h.command("completed");
-    assert.deepEqual(statuses(h.branch.at(-1).data), ["3:pending"]);
+    appendResult(h.session, result.details); // A delayed top-level result must not undo the command.
+    await h.fire("session_start", { reason: "resume" });
+    assert.deepEqual(statuses((await h.call({})).details), ["3:pending"]);
     await h.command("clear");
-    assert.deepEqual(h.branch.at(-1).data, { tasks: [], nextId: 1 });
+    await h.fire("session_start", { reason: "resume" });
+    assert.equal((await h.call({})).content[0].text, "No tasks.");
     assert.deepEqual(h.notes.slice(0, 2), ["Removed 2 completed tasks", "Removed 1 task"]);
     assert.equal(h.widget(), undefined);
 
@@ -191,7 +207,6 @@ describe("todo", () => {
     assert.match(h.widget()!.join("\n"), /~#1 A~/);
     await h.fire("before_agent_start");
     assert.equal(h.widget(), undefined);
-    assert.deepEqual(h.branch.at(-1).data, { tasks: [], nextId: 1 });
   });
 
   test("widget shows status markers and caps at 10, hiding completed tasks first", async () => {

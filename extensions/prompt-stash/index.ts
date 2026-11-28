@@ -22,8 +22,8 @@ export default function (pi: ExtensionAPI): void {
   const shortcut = {
     description: "Stash / un-stash the current prompt (Alt+Shift+S or Alt+Ctrl+S)",
     handler: (ctx: Parameters<Parameters<ExtensionAPI["registerShortcut"]>[1]["handler"]>[0]) => {
+      const text = ctx.ui.getEditorText();
       if (stash === null) {
-        const text = ctx.ui.getEditorText();
         if (!text.trim()) {
           ctx.ui.notify("Nothing to stash", "info");
           return;
@@ -32,6 +32,10 @@ export default function (pi: ExtensionAPI): void {
         ctx.ui.setEditorText("");
         ctx.ui.setStatus(STATUS_KEY, "● stashed");
       } else {
+        if (text !== "") {
+          ctx.ui.notify("Empty the editor before restoring the stash", "warning");
+          return;
+        }
         ctx.ui.setEditorText(stash);
         stash = null;
         ctx.ui.setStatus(STATUS_KEY, undefined);

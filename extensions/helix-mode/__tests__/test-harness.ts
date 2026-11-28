@@ -1,9 +1,9 @@
-import type { KeybindingsManager as AppKeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionUIContext, KeybindingsManager as AppKeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
 import {
-  CURSOR_MARKER,
   KeybindingsManager,
   TUI_KEYBINDINGS,
   setKeybindings,
+  stripTerminalSequences,
   type EditorTheme,
   type TUI,
 } from "@earendil-works/pi-tui";
@@ -37,6 +37,7 @@ export interface CreateEditorOptions {
   cols?: number;
   focused?: boolean;
   paddingX?: number;
+  factory?: ReturnType<ExtensionUIContext["getEditorComponent"]>;
   /** Extra keybinding definitions, e.g. pi's app-level `app.interrupt`. */
   keybindings?: Record<string, { defaultKeys: string | string[]; description?: string }>;
 }
@@ -46,12 +47,10 @@ export function createEditor(options: CreateEditorOptions = {}): TestEditorConte
   const keybindings = new KeybindingsManager({ ...TUI_KEYBINDINGS, ...options.keybindings } as typeof TUI_KEYBINDINGS);
   setKeybindings(keybindings);
 
-  const editor = new HelixEditor(
-    tui as unknown as TUI,
-    editorTheme,
-    () => appTheme,
-    keybindings as unknown as AppKeybindingsManager,
-  );
+  const args = [tui as unknown as TUI, editorTheme, keybindings as unknown as AppKeybindingsManager] as const;
+  const editor = options.factory
+    ? options.factory(...args) as HelixEditor
+    : new HelixEditor(args[0], args[1], () => appTheme, args[2]);
   editor.focused = options.focused ?? true;
   if (options.paddingX !== undefined) editor.setPaddingX(options.paddingX);
 
@@ -112,11 +111,7 @@ export function repeatKey(editor: HelixEditor, key: string, count: number): void
 }
 
 export function stripAnsiAndCursor(value: string): string {
-  return value
-    .replaceAll(CURSOR_MARKER, "")
-    .replace(/\x1B\][^\x07]*(?:\x07|\x1B\\)/g, "")
-    .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "")
-    .replace(/\x1B[@-Z\\-_]/g, "");
+  return stripTerminalSequences(value);
 }
 
 export function normalizedRender(editor: HelixEditor, width: number): string[] {

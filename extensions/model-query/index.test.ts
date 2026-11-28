@@ -94,6 +94,31 @@ describe("model-query index", () => {
     assert.deepEqual(result.details, { model: "openrouter/google/gemini-3-luna" });
   });
 
+  test("compares context across family representatives independent of registry order", async () => {
+    let tool: RegisteredTool | undefined;
+    extension({ registerTool: (registered: RegisteredTool) => (tool = registered) } as unknown as ExtensionAPI);
+    assert.ok(tool);
+
+    // The newer Opus wins its family despite having less context, then loses to Sol on context.
+    const older = { ...model("anthropic", "claude-opus-4-7"), contextWindow: 1_000_000 };
+    const newer = model("anthropic", "claude-opus-4-8");
+    const sol = { ...model("openai-codex", "gpt-5.6-sol"), contextWindow: 400_000 };
+    const current = model("anthropic", "claude-sonnet-4-6");
+    for (const available of [
+      [older, newer, sol], [newer, sol, older], [sol, older, newer],
+      [newer, older, sol], [older, sol, newer], [sol, newer, older],
+    ]) {
+      const result = await tool.execute("call", { intelligence: "higher" }, undefined, undefined, {
+        model: current,
+        modelRegistry: {
+          refresh: async () => ({ aborted: false, errors: new Map() }),
+          getAvailable: () => available,
+        },
+      });
+      assert.equal(result.details.model, "openai-codex/gpt-5.6-sol", available.map(({ id }) => id).join(", "));
+    }
+  });
+
   describe("restricts candidates to session-scoped models when scoping is configured", () => {
     const current = model("openai-codex", "gpt-5.6-sol");
     const sonnet = model("anthropic", "claude-sonnet-4-6");

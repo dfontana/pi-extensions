@@ -12,11 +12,7 @@
  * compute start ≤ end from the pair regardless of direction.
  */
 
-import {
-  selectionRange,
-  extractSelection,
-  linesInRange,
-} from "./buffer.js";
+import { selectionRange, linesInRange } from "./buffer.js";
 
 // ─── Type ────────────────────────────────────────────────────────────────────
 
@@ -63,33 +59,6 @@ export function normalizeRange(
   sel: SelectionState,
 ): { start: number; end: number } {
   return selectionRange(lines, sel.anchor, sel.head);
-}
-
-/**
- * Compare two {line, col} positions.
- * Returns negative if a < b, 0 if equal, positive if a > b.
- */
-function comparePos(
-  a: { line: number; col: number },
-  b: { line: number; col: number },
-): number {
-  return a.line !== b.line ? a.line - b.line : a.col - b.col;
-}
-
-/**
- * Return the textually earlier of anchor/head as {line, col}.
- * This is where the cursor lands on `i` (insert before selection).
- */
-export function selectionStart(sel: SelectionState): { line: number; col: number } {
-  return comparePos(sel.anchor, sel.head) <= 0 ? sel.anchor : sel.head;
-}
-
-/**
- * Return the textually later of anchor/head as {line, col}.
- * This is the last selected character for `a` (append after selection).
- */
-export function selectionEnd(sel: SelectionState): { line: number; col: number } {
-  return comparePos(sel.anchor, sel.head) <= 0 ? sel.head : sel.anchor;
 }
 
 // ─── Query helpers ────────────────────────────────────────────────────────────
@@ -144,43 +113,4 @@ export function selectionLineRange(
     ({ start, end } = linesOrRange);
   }
   return linesInRange(text, start, end);
-}
-
-/**
- * Return the slice of `text` covered by the selection (inclusive).
- * Replaces: extractSelection(text, range.start, range.end)
- */
-export function selectionText(
-  text: string,
-  lines: string[],
-  sel: SelectionState,
-): string;
-export function selectionText(
-  text: string,
-  range: { start: number; end: number },
-): string;
-export function selectionText(
-  text: string,
-  linesOrRange: string[] | { start: number; end: number },
-  sel?: SelectionState,
-): string {
-  let start: number, end: number;
-  if (Array.isArray(linesOrRange)) {
-    ({ start, end } = normalizeRange(linesOrRange, sel!));
-  } else {
-    ({ start, end } = linesOrRange);
-  }
-  return extractSelection(text, start, end);
-}
-
-/**
- * Compute all common selection metadata in one pass.
- * Avoids redundant normalizeRange calls when multiple properties are needed.
- */
-export function getSelectionInfo(
-  lines: string[],
-  sel: SelectionState,
-): { start: number; end: number; charCount: number; isNonEmpty: boolean } {
-  const { start, end } = normalizeRange(lines, sel);
-  return { start, end, charCount: end - start + 1, isNonEmpty: start !== end };
 }

@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { CONFIG_DIR_NAME, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, DEFAULT_MAX_BYTES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { stringify } from "yaml";
 import { renderRow, textResult, type RenderableTool, type RowResult } from "../shared/render-harness.ts";
 import scopedTools, { substitute } from "./index.ts";
@@ -14,16 +13,6 @@ interface RegisteredTool extends RenderableTool {
   description: string;
   parameters: { properties: Record<string, unknown> };
   execute: (...args: any[]) => Promise<{ content: Array<{ text: string }> }>;
-}
-
-// Real subprocess execution standing in for pi.exec, matching its contract.
-function exec(command: string, args: string[], options?: { cwd?: string; timeout?: number }) {
-  return new Promise((resolvePromise) => {
-    execFile(command, args, { cwd: options?.cwd, timeout: options?.timeout }, (error, stdout, stderr) => {
-      const code = error ? (typeof error.code === "number" ? error.code : 1) : 0;
-      resolvePromise({ stdout, stderr, code, killed: Boolean(error?.killed) });
-    });
-  });
 }
 
 /** Write a project config, bind the extension, and fire session_start. */
@@ -44,7 +33,6 @@ async function start(spec: Record<string, unknown>) {
     on(event: string, handler: (...args: any[]) => unknown) {
       events.set(event, handler);
     },
-    exec,
   } as unknown as ExtensionAPI;
   scopedTools(api);
 
@@ -135,6 +123,44 @@ describe("scoped-tools", () => {
     assert.equal(await text(call("noisy", {})), "out\n[stderr]\nwarn");
     await assert.rejects(call("failing", {}), /Command failed \(exit 3\): boom/);
     assert.equal(await text(call("silent", {})), "(no output)");
+  });
+
+  it("rejects timed-out subprocesses that exit 0 in every stage", async () => {
+    const interrupted = "trap 'echo interrupted >&2; exit 0' TERM; while :; do :; done";
+    const spec = { description: "Timeout", timeout: 0.5, commandTemplate: "echo reached" };
+    const { call } = await start({
+      validate: { ...spec, parameters: { p: { type: "string", description: "Value", validationCmd: interrupted } } },
+      resolve: { ...spec, hiddenParameters: { p: { valueFromCmd: interrupted } } },
+      execute: { ...spec, commandTemplate: interrupted },
+    });
+    for (const [name, args, message] of [
+      ["validate", { p: "x" }, /Invalid value .*timed out.*interrupted/],
+      ["resolve", {}, /Failed to resolve .*timed out.*interrupted/],
+      ["execute", {}, /Command timed out.*interrupted/],
+    ] as const) {
+      await assert.rejects(call(name, args), message);
+    }
+  });
+
+  it("returns bounded output on success and failure without shortening hidden values", async () => {
+    const flood = "printf '%01100000dlast' 0";
+    const { call } = await start({
+      success: { description: "Large stdout", commandTemplate: flood },
+      failure: { description: "Large stderr", commandTemplate: `${flood} >&2; exit 3` },
+      hidden: { description: "Large hidden value", hiddenParameters: { p: { valueFromCmd: flood } }, commandTemplate: 'echo "$P"' },
+    });
+    const check = (message: string) => {
+      assert.match(message, /\[output truncated\]/);
+      assert.match(message, /last$/);
+      assert.ok(Buffer.byteLength(message) <= DEFAULT_MAX_BYTES + 64);
+    };
+    check(await text(call("success", {})));
+    await assert.rejects(call("failure", {}), (error: Error) => {
+      assert.match(error.message, /^Command failed \(exit 3\)/);
+      check(error.message);
+      return true;
+    });
+    await assert.rejects(call("hidden", {}), /Failed to resolve parameter "p": output truncated/);
   });
 
   it("leaves unmatched $NAMES alone so templates can use environment variables", async () => {

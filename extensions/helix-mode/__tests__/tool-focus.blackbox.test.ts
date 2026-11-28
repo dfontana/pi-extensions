@@ -1,59 +1,76 @@
 import assert from "node:assert/strict";
-import { beforeEach, describe, it } from "node:test";
-import type { Component } from "@earendil-works/pi-tui";
+import { afterEach, before, describe, it } from "node:test";
+import { initTheme, ToolExecutionComponent, type ExtensionAPI, type ExtensionUIContext, type ToolRendererResolver, type ToolRenderers } from "@earendil-works/pi-coding-agent";
+import { Container, Text, type Component, type TUI } from "@earendil-works/pi-tui";
 
-import { resetToolFocus } from "../../shared/tool-focus.ts";
-import { compactRow } from "../../shared/tool-row.ts";
+import builtinRows from "../../builtin-rows/index.ts";
+import { attachToolFocus, resetToolFocus } from "../../shared/tool-focus.ts";
+import { resultText } from "../../shared/tool-row.ts";
+import helix from "../index.ts";
 import { createEditor, enterNormal, Keys, press, stripAnsiAndCursor, typeText } from "./test-harness.js";
 
-const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
-const row = compactRow<{ query: string }>({ name: "demo", title: ({ args }) => [args.query] });
+let row: ToolRenderers;
+builtinRows({
+  registerToolRenderer(resolve: ToolRendererResolver) {
+    row = resolve("read", () => ({
+      renderCall: () => new Container(),
+      renderResult: (result) => new Text(resultText(result), 0, 0),
+    }))!;
+  },
+} as unknown as ExtensionAPI);
 
-/**
- * A transcript document the way pi composes it: one row per tool call, each
- * a spacer, the call slot, and the result slot, re-rendered on every frame
- * with pi's global expanded state.
- */
-function transcript(ids: string[], outputLines = 1) {
-  const global = { expanded: false };
-  const states = new Map(ids.map((id) => [id, {}]));
-  const document: Component = {
-    render(width) {
-      const lines: string[] = [];
-      for (const id of ids) {
-        const context = {
-          args: { query: id },
-          toolCallId: id,
-          state: states.get(id),
-          lastComponent: undefined,
-          invalidate() {},
-          isPartial: false,
-          isError: false,
-          expanded: global.expanded,
-        };
-        const output = Array.from({ length: outputLines }, (_, i) => `${id} output ${i + 1}`).join("\n");
-        lines.push("");
-        lines.push(...row.renderCall(context.args, theme, context).render(width));
-        lines.push(
-          ...row
-            .renderResult({ content: [{ type: "text", text: output }], details: undefined }, { expanded: global.expanded, isPartial: false }, theme, context)
-            .render(width),
-        );
-      }
-      return lines;
-    },
-    invalidate() {},
+function startHelix(mode: "tui" | "print", getToolsExpanded: () => boolean) {
+  const events = new Map<string, (event: { type: string; reason: string }, ctx: unknown) => void>();
+  helix({ on: events.set.bind(events), registerCommand() {} } as unknown as ExtensionAPI);
+  let factory: ReturnType<ExtensionUIContext["getEditorComponent"]>;
+  const ctx = { mode, ui: {
+    getToolsExpanded,
+    getEditorComponent: () => factory,
+    setEditorComponent: (value: typeof factory) => { if (mode === "tui") factory = value; },
+  } };
+  events.get("session_start")!({ type: "session_start", reason: "startup" }, ctx);
+  return { factory, shutdown: () => events.get("session_shutdown")!({ type: "session_shutdown", reason: "resume" }, ctx) };
+}
+
+/** Real Pi rows: renderer state and result components persist across paints. */
+function transcript(tui: TUI, ids: string[], outputLines = 1) {
+  const document = new Container();
+  const replace = (ids: string[]) => {
+    document.clear();
+    for (const id of ids) {
+      const component = new ToolExecutionComponent("read", id, { path: id }, { outputPad: 0 }, row, tui, process.cwd());
+      const text = Array.from({ length: outputLines }, (_, i) => `${id} output ${i + 1}`).join("\n");
+      component.updateResult({ content: [{ type: "text", text }], isError: false });
+      document.addChild(component);
+    }
   };
-  return { document, global, lines: () => document.render(80).map((line) => stripAnsiAndCursor(line).trimEnd()) };
+  let globallyExpanded = false;
+  const setExpanded = (expanded: boolean) => {
+    globallyExpanded = expanded;
+    for (const child of document.children) if (child instanceof ToolExecutionComponent) child.setExpanded(expanded);
+  };
+  const lines = () => document.render(80).map((line) => stripAnsiAndCursor(line).trimEnd());
+  const click = (index: number) => {
+    const row = document.children[index] as ToolExecutionComponent;
+    const lines = row.render(80);
+    const y = lines.findIndex((line) => stripAnsiAndCursor(line).includes("read ✓"));
+    assert.ok(row.handleMouse({ type: "click", button: "left", x: 1, y, screenX: 1, screenY: y,
+      width: 80, height: lines.length, shift: false, alt: false, ctrl: false })?.handled);
+  };
+  replace(ids);
+  return { document, replace, setExpanded, click, getExpanded: () => globallyExpanded, lines, content: () => lines().filter(Boolean) };
 }
 
 function setup(ids: string[], options: { fullscreen?: boolean; rows?: number; outputLines?: number } = {}) {
   const fullscreenMode = options.fullscreen ?? true;
+  let doc: ReturnType<typeof transcript> | undefined;
+  const session = startHelix("tui", () => doc?.getExpanded() ?? false);
   const { editor, tui } = createEditor({
+    factory: session.factory,
     rows: options.rows ?? 24,
     keybindings: { "app.interrupt": { defaultKeys: "escape" } },
   });
-  const doc = transcript(ids, options.outputLines);
+  const mounted = doc = transcript(tui as unknown as TUI, ids, options.outputLines);
   const dock: Component = { render: () => ["", "", ""], invalidate() {} };
   const scrolls: number[] = [];
   const viewport = (options.rows ?? 24) - 3;
@@ -62,7 +79,7 @@ function setup(ids: string[], options: { fullscreen?: boolean; rows?: number; ou
     viewportTop: 0,
     scrollBy(lines: number) {
       scrolls.push(lines);
-      const max = Math.max(0, doc.lines().length - viewport);
+      const max = Math.max(0, mounted.lines().length - viewport);
       fullscreen.viewportTop = Math.max(0, Math.min(max, fullscreen.viewportTop + lines));
     },
   };
@@ -87,24 +104,25 @@ function setup(ids: string[], options: { fullscreen?: boolean; rows?: number; ou
   editor.onSubmit = (text) => {
     submitted = text;
   };
-  return { editor, doc, scrolls, fullscreen, setMode, submitted: () => submitted };
+  return { editor, tui: tui as unknown as TUI, doc, scrolls, fullscreen, setMode, submitted: () => submitted, shutdown: session.shutdown };
 }
 
 const selected = (lines: string[]) => lines.filter((line) => line.startsWith("▶ ")).map((line) => line.slice(2));
 
 describe("helix-mode tool-focus", () => {
-  beforeEach(() => resetToolFocus());
+  before(() => initTheme("dark"));
+  afterEach(() => resetToolFocus());
 
   it("moves the selection with , and . starting from the most recent row and clamping at the ends", () => {
     const { editor, doc } = setup(["a", "b", "c"]);
     enterNormal(editor);
 
     const steps: Array<[string, string]> = [
-      [".", "demo ✓ c"],
-      [",", "demo ✓ b"],
-      [",", "demo ✓ a"],
-      [",", "demo ✓ a"],
-      [".", "demo ✓ b"],
+      [".", "read ✓ c"],
+      [",", "read ✓ b"],
+      [",", "read ✓ a"],
+      [",", "read ✓ a"],
+      [".", "read ✓ b"],
     ];
     for (const [key, expected] of steps) {
       press(editor, key);
@@ -119,26 +137,56 @@ describe("helix-mode tool-focus", () => {
     enterNormal(editor);
 
     press(editor, ",", "\r");
-    assert.deepEqual(doc.lines(), ["", "demo ✓ a", "", "▶ demo ✓ b", "b output 1"]);
+    assert.deepEqual(doc.content(), ["read ✓ a", "▶ read ✓ b", "b output 1"]);
     assert.equal(submitted(), undefined, "Enter toggles instead of submitting while a row is selected");
 
     press(editor, "\r");
-    assert.deepEqual(doc.lines(), ["", "demo ✓ a", "", "▶ demo ✓ b"]);
+    assert.deepEqual(doc.content(), ["read ✓ a", "▶ read ✓ b"]);
 
     press(editor, Keys.escape, "\r");
     assert.equal(submitted(), "hello");
   });
 
-  it("keeps a toggled row after the selection clears and resets it when the global state changes", () => {
-    const { editor, doc } = setup(["a", "b"]);
+  it("keeps each override independent of other rows and Ctrl+O", () => {
+    const { editor, doc } = setup(["a", "b", "c"]);
     enterNormal(editor);
-    press(editor, ".", "\r", Keys.escape);
-    assert.deepEqual(doc.lines(), ["", "demo ✓ a", "", "demo ✓ b", "b output 1"]);
+    press(editor, ".", ",", "\r", Keys.escape); // Expand b only.
+    assert.deepEqual(doc.content(), ["read ✓ a", "read ✓ b", "b output 1", "read ✓ c"]);
 
-    doc.global.expanded = true;
-    assert.deepEqual(doc.lines(), ["", "demo ✓ a", "a output 1", "", "demo ✓ b", "b output 1"]);
-    doc.global.expanded = false;
-    assert.deepEqual(doc.lines(), ["", "demo ✓ a", "", "demo ✓ b"], "ctrl+o resets per-row overrides");
+    doc.setExpanded(true); // Pi's Ctrl+O updates each mounted component.
+    press(editor, ".", "\r", Keys.escape); // Collapse c only.
+    assert.deepEqual(doc.content(), ["read ✓ a", "a output 1", "read ✓ b", "b output 1", "read ✓ c"]);
+    doc.setExpanded(false);
+    assert.deepEqual(doc.content(), ["read ✓ a", "read ✓ b", "b output 1", "read ✓ c"]);
+    doc.setExpanded(true);
+    doc.click(1);
+    assert.deepEqual(doc.content(), ["read ✓ a", "a output 1", "read ✓ b", "read ✓ c"]);
+    doc.click(1);
+    assert.deepEqual(doc.content(), ["read ✓ a", "a output 1", "read ✓ b", "b output 1", "read ✓ c"]);
+  });
+
+  it("drops the old selection on transcript replacement and owning session shutdown", () => {
+    const { editor, doc, tui, submitted, shutdown } = setup(["a"]);
+    typeText(editor, "draft");
+    enterNormal(editor);
+    press(editor, ".", "\r");
+    assert.deepEqual(doc.content(), ["▶ read ✓ a", "a output 1"]);
+
+    doc.replace(["a"]); // A shared branch call ID is rendered into a new component.
+    press(editor, "\r");
+    assert.equal(submitted(), "draft");
+    assert.deepEqual(doc.content(), ["read ✓ a"]);
+    press(editor, ".", "\r");
+    assert.deepEqual(doc.content(), ["▶ read ✓ a", "a output 1"]);
+
+    startHelix("print", () => false).shutdown();
+    assert.deepEqual(selected(doc.lines()), ["read ✓ a"]);
+    shutdown();
+    press(editor, ".");
+    assert.deepEqual(selected(doc.lines()), []);
+    attachToolFocus(tui, doc.getExpanded);
+    press(editor, ".");
+    assert.deepEqual(selected(doc.lines()), ["read ✓ a"]);
   });
 
   it("clears the selection with Escape and only then lets Escape reach the app", () => {
@@ -171,13 +219,13 @@ describe("helix-mode tool-focus", () => {
 
   it("scrolls the selected row's title to the top of the fullscreen transcript", () => {
     const ids = Array.from({ length: 30 }, (_, i) => `r${i}`);
-    // 24 rows minus a 3-line dock leaves a 21-line viewport over 30 rows × 2 lines.
+    // 24 rows minus a 3-line dock leaves a 21-line viewport.
     const { editor, doc, fullscreen } = setup(ids, { rows: 24, outputLines: 3 });
     enterNormal(editor);
-    const titleLine = (id: string) => doc.lines().findIndex((line) => line === `▶ demo ✓ ${id}`);
+    const titleLine = (id: string) => doc.lines().findIndex((line) => line === `▶ read ✓ ${id}`);
 
     press(editor, ".");
-    assert.equal(titleLine("r29"), doc.lines().length - 1);
+    assert.deepEqual(selected(doc.lines()), ["read ✓ r29"]);
     assert.equal(fullscreen.viewportTop, doc.lines().length - 21, "the last rows cannot scroll past the end");
 
     for (let i = 0; i < 23; i++) press(editor, ",");
@@ -202,7 +250,7 @@ describe("helix-mode tool-focus", () => {
     typeText(editor, "hi");
     enterNormal(editor);
     press(editor, ".");
-    assert.deepEqual(selected(doc.lines()), ["demo ✓ b"]);
+    assert.deepEqual(selected(doc.lines()), ["read ✓ b"]);
 
     setMode("regular");
     const scrollsBefore = scrolls.length;
@@ -213,9 +261,9 @@ describe("helix-mode tool-focus", () => {
     assert.equal(editor.getText(), "hi", ", is swallowed like any unbound Normal key");
 
     setMode("fullscreen");
-    assert.deepEqual(selected(doc.lines()), ["demo ✓ b"], "the selection survives the round trip");
+    assert.deepEqual(selected(doc.lines()), ["read ✓ b"], "the selection survives the round trip");
     press(editor, ",");
-    assert.deepEqual(selected(doc.lines()), ["demo ✓ a"]);
+    assert.deepEqual(selected(doc.lines()), ["read ✓ a"]);
 
     setMode("regular");
     press(editor, "\r");

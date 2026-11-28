@@ -66,7 +66,7 @@ In fullscreen mode (`tuiMode: "fullscreen"`), Normal and Select mode can target 
 | `Enter` | Expand or collapse the selected row only (submits as usual when nothing is selected) |
 | `Escape` | Clear the selection (then behaves as usual) |
 
-A toggled row keeps its state after the selection clears, until Ctrl+O resets all rows. In regular mode these keys behave as if unbound and no marker is shown, because the terminal cannot be scrolled to a row and pi's redraw of an off-screen change jumps to the bottom; switching back to fullscreen restores the selection.
+A toggled row keeps its state after the selection clears. Ctrl+O changes expansion for rows that have not been toggled individually. In regular mode these keys behave as if unbound and no marker is shown, because the terminal cannot be scrolled to a row and pi's redraw of an off-screen change jumps to the bottom; switching back to fullscreen restores the selection.
 
 ## Limitations and Technical details
 

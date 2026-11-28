@@ -54,7 +54,7 @@ describe("model-query query", () => {
   test("resolves Pi-style fuzzy short names and ranks ambiguous routes deterministically", () => {
     assert.equal(resolveModelQuery({ available: [sol, terra], model: "gpt56sol" }).model, canonicalModel(sol));
     assert.equal(resolveModelQuery({ available: [solRoute, sol] }).model, canonicalModel(sol));
-    assert.equal(resolveModelQuery({ available: [sol, solRoute].reverse() }).model, canonicalModel(sol));
+    assert.equal(resolveModelQuery({ available: [sol, solRoute] }).model, canonicalModel(sol));
     assert.equal(resolveModelQuery({ available: [sol], model: "GPT-5.6-SOL" }).model, canonicalModel(sol));
     assert.throws(() => resolveModelQuery({ available: [sol], model: "Google Nano Banana Pro" }), /not available/);
   });
@@ -151,15 +151,15 @@ describe("model-query query", () => {
     assert.throws(() => resolveModelQuery({ current: custom, available: [custom], intelligence: "higher" }), /unrecognized/);
   });
 
-  test("compares versions, release dates, context, and canonical identity independent of order", () => {
-    const old = model("anthropic", "claude-opus-4-7", { contextWindow: 1_000_000 });
-    const dated = model("anthropic", "claude-opus-4-20250514", { contextWindow: 1_000_000 });
-    const newer = model("anthropic", "claude-opus-4-8", { contextWindow: 1_000_000 });
-    assert.equal(resolveModelQuery({ available: [old, dated, newer] }).model, canonicalModel(newer));
+  test("uses version and release date within a family and canonical ID as the final tie-break", () => {
+    const oldVersion = model("anthropic", "claude-opus-4-7-20260514", { contextWindow: 1_000_000 });
+    const oldDate = model("anthropic", "claude-opus-4-8-20250514", { contextWindow: 1_000_000 });
+    const newest = model("anthropic", "claude-opus-4-8-20260514");
+    assert.equal(resolveModelQuery({ available: [oldVersion, oldDate, newest] }).model, canonicalModel(newest));
 
-    const small = model("anthropic", "claude-opus-4-8", { contextWindow: 200_000 });
-    const large = model("anthropic", "claude-opus-4-8", { contextWindow: 1_000_000 });
-    assert.equal(resolveModelQuery({ available: [small, large] }).model, canonicalModel(large));
+    for (const available of [[sol, terra], [terra, sol]]) {
+      assert.equal(resolveModelQuery({ available }).model, "anthropic/claude-sonnet-4-6");
+    }
   });
 
   test("honors explicit thinking suffixes and explicit thinking precedence", () => {

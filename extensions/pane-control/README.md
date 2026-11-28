@@ -29,5 +29,5 @@ Pane operations are sequential: open a pane, wait for its prompt when necessary,
 - `pane_open` starts a fresh shell in the invoking pane's current working directory. To use a different directory, `cd` after opening. It does not inherit Pi's environment variables; source any required environment files inside the pane.
 - Pane IDs are backend-specific. Use the ID returned by `pane_open` or discovered with `pane_list`.
 - Only control panes you created unless the user explicitly asks you to use an existing pane.
-- A plain pane dump does not show focus or selection colors. Use `ansi: true` to inspect styling escapes, or verify focus through behavior.
+- A plain pane dump does not show focus or selection colors. Use `ansi: true` to inspect styling escapes, or verify focus through behavior. Large dumps show only the most recent output when marked `[output truncated]`; large listings and errors are also limited.
 - Kitty remote control requires either a usable listen socket or a controlling TTY that can carry its authentication protocol. If this is unavailable, the extension falls back to Zellij when possible.

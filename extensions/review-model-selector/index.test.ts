@@ -57,13 +57,14 @@ describe("review-model-selector index", () => {
     assert.equal(result.details.thinking, "high");
   });
 
-  test("caps reviewer selection at the sol tier without parameterization", async () => {
+  test("caps reviewer selection at the sol tier and preserves the exact winning ID", async () => {
     let tool: RegisteredTool | undefined;
     extension({ registerTool: (registered: RegisteredTool) => (tool = registered) } as unknown as ExtensionAPI);
     assert.ok(tool);
 
     const astra = model("openai", "gpt-5.6-astra");
-    const sol = model("anthropic", "claude-opus-4-8");
+    const sol = model("anthropic", "Claude-opus-4-8");
+    const solVariant = model("anthropic", "claude-opus-4-8");
     const result = await tool.execute(
       "call",
       { intelligence: "higher", thinking: "high" },
@@ -73,12 +74,12 @@ describe("review-model-selector index", () => {
         model: model("openai", "gpt-5.6-terra"),
         modelRegistry: {
           refresh: async () => ({ aborted: false, errors: new Map() }),
-          getAvailable: () => [astra, sol],
+          getAvailable: () => [astra, solVariant, sol],
         },
       },
     );
 
-    assert.equal(result.details.model, "anthropic/claude-opus-4-8");
+    assert.equal(result.details.model, "anthropic/Claude-opus-4-8");
     assert.equal(result.details.thinking, "high");
   });
 

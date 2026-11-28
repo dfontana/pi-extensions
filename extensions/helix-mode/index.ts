@@ -16,6 +16,8 @@
  */
 
 import type { ExtensionAPI, ExtensionContext, ExtensionCommandContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { TUI } from "@earendil-works/pi-tui";
+import { attachToolFocus, resetToolFocus } from "../shared/tool-focus.ts";
 import { HelixEditor } from "./editor.js";
 
 export default function (pi: ExtensionAPI): void {
@@ -24,18 +26,25 @@ export default function (pi: ExtensionAPI): void {
   // Saved factory from before we installed our own.
   let previousFactory: ReturnType<ExtensionUIContext["getEditorComponent"]>;
   let helixInstalled = false;
+  let attachedTui: TUI | undefined;
 
   function installHelix(ctx: ExtensionContext | ExtensionCommandContext): void {
-    if (helixInstalled) return;
+    if (helixInstalled || ctx.mode !== "tui") return;
     previousFactory = ctx.ui.getEditorComponent();
     ctx.ui.setEditorComponent(
-      (tui, theme, keybindings) => new HelixEditor(tui, theme, () => ctx.ui.theme, keybindings),
+      (tui, theme, keybindings) => {
+        attachedTui = tui;
+        attachToolFocus(tui, () => ctx.ui.getToolsExpanded());
+        return new HelixEditor(tui, theme, () => ctx.ui.theme, keybindings);
+      },
     );
     helixInstalled = true;
   }
 
   function uninstallHelix(ctx: ExtensionContext | ExtensionCommandContext): void {
     if (!helixInstalled) return;
+    if (attachedTui) resetToolFocus(attachedTui);
+    attachedTui = undefined;
     ctx.ui.setEditorComponent(previousFactory);
     helixInstalled = false;
     previousFactory = undefined;

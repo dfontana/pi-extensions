@@ -32,9 +32,9 @@ import {
 
 // ─── Jujutsu Bookmark Detection (async, activity-triggered) ───────────────
 
-function execAsync(cmd: string, args: string[], cwd: string): Promise<string | null> {
+function execJj(args: string[], cwd: string): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { cwd, encoding: "utf8", timeout: 5000 }, (err, stdout) => {
+    execFile("jj", ["--ignore-working-copy", ...args], { cwd, encoding: "utf8", timeout: 5000 }, (err, stdout) => {
       if (err) resolve(null);
       else resolve(stdout.trim());
     });
@@ -42,13 +42,12 @@ function execAsync(cmd: string, args: string[], cwd: string): Promise<string | n
 }
 
 async function detectJjRepo(cwd: string): Promise<boolean> {
-  const result = await execAsync("jj", ["root", "--quiet"], cwd);
+  const result = await execJj(["root", "--quiet"], cwd);
   return result !== null;
 }
 
 async function resolveJjBookmark(cwd: string): Promise<string | null> {
-  const result = await execAsync(
-    "jj",
+  const result = await execJj(
     ["log", "-r", "ancestors(@) & bookmarks()", "-T", "local_bookmarks.map(|c| c.name())", "-n", "1", "--no-graph"],
     cwd,
   );
@@ -304,13 +303,15 @@ export default function (pi: ExtensionAPI) {
   // ─── Event: model changes ───────────────────────────────────────────────
 
   pi.on("model_select", async (event, ctx) => {
+    if (ctx.mode !== "tui") return;
     modelId = event.model.id;
     syncCodexUsage(ctx, event.model);
     ensureOpenRouterPricing(ctx);
     requestRender();
   });
 
-  pi.on("thinking_level_select", async (event, _ctx) => {
+  pi.on("thinking_level_select", async (event, ctx) => {
+    if (ctx.mode !== "tui") return;
     thinkingLevel = event.level;
     requestRender();
   });
@@ -318,7 +319,7 @@ export default function (pi: ExtensionAPI) {
   // ─── Event: track cost from responses (OpenRouter API or pi built-in) ───
 
   pi.on("message_end", async (event, ctx) => {
-    if (event.message.role !== "assistant") return;
+    if (ctx.mode !== "tui" || event.message.role !== "assistant") return;
     const provider = event.message.provider;
     if (provider === "openai-codex" && codexUsageModel) {
       void refreshCodexUsage(ctx, codexUsageModel, codexUsageGeneration);
@@ -366,6 +367,8 @@ export default function (pi: ExtensionAPI) {
   // ─── Session start: install custom footer ───────────────────────────────
 
   pi.on("session_start", async (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+
     // Reset state
     costState = { orCost: 0, piCost: 0, totalCacheDiscount: 0, lastProvider: "", lastModel: "", seenIds: new Set() };
     cachedTotalInput = 0;
@@ -395,9 +398,6 @@ export default function (pi: ExtensionAPI) {
 
     // Fire initial jj bookmark lookup
     refreshJjBookmark();
-
-    // The usage bridge and custom footer are TUI-only; headless modes do no usage polling.
-    if (ctx.mode !== "tui") return;
 
     let unsubBranchChange: (() => void) | null = null;
 
@@ -504,6 +504,7 @@ export default function (pi: ExtensionAPI) {
   // ─── Cleanup ────────────────────────────────────────────────────────────
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
     stopCodexUsage();
     vcsCwd = null;
     isJjRepo = false;

@@ -10,14 +10,12 @@
  * detection is empirical: each backend is probed with a real command and only
  * a responding backend is used.
  *
- * Commands are built here but executed through an injected Run (type-only
- * mirror of pi.exec) so argv construction stays unit-testable.
+ * Commands are built here but executed through an injected Run so the
+ * multiplexer protocol can be tested without a live terminal.
  */
 
-import type { ExecOptions, ExecResult } from "@earendil-works/pi-coding-agent";
+import { errorDetail, execFailure, previewOutput, type Run } from "../shared/bounded-exec.ts";
 import { toKittyKey, toZellijKey } from "./keys.ts";
-
-export type Run = (cmd: string, args: string[], options?: ExecOptions) => Promise<ExecResult>;
 
 export interface OpenOptions {
   direction: "right" | "down";
@@ -63,19 +61,27 @@ export interface PaneBackend {
 const PROBE_TIMEOUT_MS = 3_000;
 const COMMAND_TIMEOUT_MS = 15_000;
 
+type OutputMode = "exact" | "preview";
+
 async function execOk(
   run: Run,
   what: string,
   cmd: string,
   args: string[],
   signal?: AbortSignal,
+  output?: OutputMode,
 ): Promise<string> {
-  const result = await run(cmd, args, { timeout: COMMAND_TIMEOUT_MS, signal });
-  if (result.code !== 0) {
-    const detail = (result.stderr || result.stdout).trim();
-    throw new Error(`${what} failed (exit ${result.code})${detail ? `: ${detail}` : ""}`);
-  }
+  const result = await run(cmd, args, { timeout: COMMAND_TIMEOUT_MS, signal, tail: output === "preview" });
+  const failure = execFailure(result);
+  if (failure) throw new Error(`${what} ${failure}${errorDetail(result)}`);
+  if (output === "preview") return previewOutput(result.stdout, result.stdoutTruncated);
+  if (output === "exact" && result.stdoutTruncated) throw new Error(`${what}: output truncated`);
   return result.stdout;
+}
+
+function parseListing<T>(out: string): T {
+  // In particular, do not surface raw Kitty listing diagnostics containing env vars.
+  try { return JSON.parse(out); } catch { throw new Error("Pane backend returned an invalid JSON listing"); }
 }
 
 /**
@@ -113,8 +119,8 @@ export class KittyBackend implements PaneBackend {
     return ["@", ...(this.listenOn ? ["--to", this.listenOn] : []), ...rest];
   }
 
-  private exec(what: string, rest: string[], signal?: AbortSignal): Promise<string> {
-    return execOk(this.run, what, "kitten", this.args(...rest), signal);
+  private exec(what: string, rest: string[], signal?: AbortSignal, output?: OutputMode): Promise<string> {
+    return execOk(this.run, what, "kitten", this.args(...rest), signal, output);
   }
 
   /** `--match` accepts boolean query expressions, so ids must stay strictly numeric. */
@@ -128,7 +134,7 @@ export class KittyBackend implements PaneBackend {
   async probe(signal?: AbortSignal): Promise<boolean> {
     try {
       const r = await this.run("kitten", this.args("ls"), { timeout: PROBE_TIMEOUT_MS, signal });
-      return r.code === 0 && r.stdout.trim().startsWith("[");
+      return !execFailure(r) && r.stdout.trim().startsWith("[");
     } catch {
       return false;
     }
@@ -152,9 +158,9 @@ export class KittyBackend implements PaneBackend {
     // --hold keeps the window open after the command exits so its final
     // output/exit state stays readable.
     if (opts.command) rest.push("--hold", "sh", "-c", opts.command);
-    const out = (await this.exec("kitten @ launch", rest, signal)).trim();
-    if (!/^\d+$/.test(out)) {
-      throw new Error(`kitten @ launch returned unexpected output: ${out || "(empty)"}`);
+    const out = (await this.exec("kitten @ launch", rest, signal, "exact")).trim();
+    if (!/^\d{1,20}$/.test(out)) {
+      throw new Error(`kitten @ launch returned unexpected output: ${previewOutput(out) || "(empty)"}`);
     }
     return out;
   }
@@ -181,7 +187,7 @@ export class KittyBackend implements PaneBackend {
     const rest = ["get-text", "--match", this.matchArg(paneId)];
     if (opts.scrollback) rest.push("--extent=all");
     if (opts.ansi) rest.push("--ansi");
-    return await this.exec("kitten @ get-text", rest, signal);
+    return await this.exec("kitten @ get-text", rest, signal, "preview");
   }
 
   async close(paneId: string, signal?: AbortSignal): Promise<void> {
@@ -190,8 +196,8 @@ export class KittyBackend implements PaneBackend {
 
   async list(signal?: AbortSignal): Promise<PaneInfo[]> {
     // `ls` dumps every window's full env; flatten to the fields an agent needs.
-    const out = await this.exec("kitten @ ls", ["ls"], signal);
-    const osWindows = JSON.parse(out) as KittyWindowListing[];
+    const out = await this.exec("kitten @ ls", ["ls"], signal, "exact");
+    const osWindows = parseListing<KittyWindowListing[]>(out);
     const panes: PaneInfo[] = [];
     for (const os of osWindows) {
       for (const tab of os.tabs ?? []) {
@@ -225,8 +231,8 @@ export class ZellijBackend implements PaneBackend {
 
   constructor(private readonly run: Run) {}
 
-  private exec(what: string, rest: string[], signal?: AbortSignal): Promise<string> {
-    return execOk(this.run, what, "zellij", ["action", ...rest], signal);
+  private exec(what: string, rest: string[], signal?: AbortSignal, output?: OutputMode): Promise<string> {
+    return execOk(this.run, what, "zellij", ["action", ...rest], signal, output);
   }
 
   private paneArg(paneId: string): string {
@@ -242,7 +248,7 @@ export class ZellijBackend implements PaneBackend {
         timeout: PROBE_TIMEOUT_MS,
         signal,
       });
-      return r.code === 0;
+      return !execFailure(r);
     } catch {
       return false;
     }
@@ -252,10 +258,10 @@ export class ZellijBackend implements PaneBackend {
     const rest = ["new-pane", "-d", opts.direction];
     if (opts.name) rest.push("-n", opts.name);
     if (opts.command) rest.push("--", "sh", "-c", opts.command);
-    const out = (await this.exec("zellij action new-pane", rest, signal)).trim();
+    const out = (await this.exec("zellij action new-pane", rest, signal, "exact")).trim();
     const id = out.match(/(terminal|plugin)_\d+/)?.[0];
-    if (!id) {
-      throw new Error(`zellij action new-pane returned unexpected output: ${out || "(empty)"}`);
+    if (!id || id.length > "terminal_".length + 20) {
+      throw new Error(`zellij action new-pane returned unexpected output: ${previewOutput(out) || "(empty)"}`);
     }
     return id;
   }
@@ -278,7 +284,7 @@ export class ZellijBackend implements PaneBackend {
     const rest = ["dump-screen", "-p", this.paneArg(paneId)];
     if (opts.scrollback) rest.push("-f");
     if (opts.ansi) rest.push("-a");
-    return await this.exec("zellij action dump-screen", rest, signal);
+    return await this.exec("zellij action dump-screen", rest, signal, "preview");
   }
 
   async close(paneId: string, signal?: AbortSignal): Promise<void> {
@@ -290,8 +296,9 @@ export class ZellijBackend implements PaneBackend {
       "zellij action list-panes",
       ["list-panes", "-j", "-s", "-c", "-t"],
       signal,
+      "exact",
     );
-    const panes = JSON.parse(out) as ZellijPaneListing[];
+    const panes = parseListing<ZellijPaneListing[]>(out);
     return panes.map((p) => ({
       pane_id: `${p.is_plugin ? "plugin" : "terminal"}_${p.id}`,
       title: p.title,

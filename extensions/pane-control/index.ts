@@ -18,9 +18,10 @@
  */
 
 import { Type, StringEnum } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { boundedExec, previewOutput, type Run } from "../shared/bounded-exec.ts";
 import { compactRow, countLabel, oneLine, param, primary, resultText, summary } from "../shared/tool-row.ts";
-import { detectBackend, type DetectResult, type PaneBackend, type Run } from "./backends.ts";
+import { detectBackend, type DetectResult, type PaneBackend } from "./backends.ts";
 
 function ok<Details = undefined>(text: string, details?: Details) {
   return { content: [{ type: "text" as const, text }], details: details as Details };
@@ -230,12 +231,26 @@ function registerPaneTools(pi: ExtensionAPI, backend: PaneBackend) {
     ...listRow,
     async execute(_id, _params, signal, _onUpdate, ctx) {
       const panes = await backend.list(signal ?? ctx.signal);
-      return ok(JSON.stringify(panes, null, 2), { panes: panes.length });
+      // A tab title may be repeated across all its panes. Stop formatting
+      // before flattened metadata expands beyond the visible output budget.
+      const entries: string[] = [];
+      let bytes = 2;
+      for (const pane of panes) {
+        const entry = JSON.stringify(pane, null, 2).replace(/^/gm, "  ");
+        bytes += Buffer.byteLength(entry) + 2;
+        if (bytes > DEFAULT_MAX_BYTES) break;
+        entries.push(entry);
+      }
+      // When metadata doesn't fit, keep the discoverable pane IDs instead.
+      const idsOnly = entries.length < panes.length;
+      const listing = idsOnly ? JSON.stringify(panes.map(({ pane_id }) => pane_id), null, 2)
+        : entries.length ? `[\n${entries.join(",\n")}\n]` : "[]";
+      return ok(previewOutput(listing, idsOnly), { panes: panes.length });
     },
   });
 }
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, run: Run = boundedExec) {
   // Pane tools are terminal/TUI-only. In-process subagent sessions inherit
   // extensions but run headlessly, so skip them before detection to avoid
   // competing with the active TUI for Kitty's controlling-TTY response stream.
@@ -248,8 +263,7 @@ export default function (pi: ExtensionAPI) {
   // A detached probe can outlive print mode or a session reload. Discard its
   // result when the owning extension runtime shuts down; otherwise its captured
   // pi would try to register tools on a stale runtime. The probes already have
-  // a three-second timeout, so leaving an in-flight child alone also avoids
-  // extending shutdown with pi.exec's force-kill timer.
+  // a three-second timeout, so let an in-flight probe finish on its own.
   let detection: Promise<DetectResult> | undefined;
   let handled = false;
   let active = true;
@@ -260,8 +274,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     if (!active || ctx.mode !== "tui") return;
-    const run: Run = (cmd, args, options) => pi.exec(cmd, args, options);
-    detection ??= detectBackend(process.env, run);
+    detection ??= detectBackend(process.env, (cmd, args, options) => run(cmd, args, { cwd: ctx.cwd, ...options }));
     void detection
       .then((result) => {
         if (!active || handled) return;

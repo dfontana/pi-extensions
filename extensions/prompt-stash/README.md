@@ -8,7 +8,10 @@ None.
 
 ## Provides
 
-- `Alt+Shift+S` or `Alt+Ctrl+S` shortcut — if nothing is stashed, saves the current editor text and clears the editor (a `● stashed` footer indicator appears); if something is stashed, restores it. Stashing an empty editor is a no-op with an info notice.
+- `Alt+Shift+S` or `Alt+Ctrl+S` saves the current draft and clears the editor
+  (a `● stashed` footer indicator appears). Press again with an empty editor
+  to restore it. If the editor isn't empty, both drafts are kept and a warning
+  is shown. Stashing an empty editor is a no-op with an info notice.
 
 ## Limitations and Technical details
 

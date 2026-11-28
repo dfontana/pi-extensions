@@ -1,6 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import type { ExecResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_MAX_BYTES, type ExecResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Run } from "../shared/bounded-exec.ts";
 import { renderRow, textResult, type RenderableTool, type RowResult } from "../shared/render-harness.ts";
 import paneControl from "./index.ts";
 
@@ -10,6 +11,7 @@ interface RegisteredTool extends RenderableTool {
   name: string;
   description: string;
   parameters: { properties: Record<string, unknown> };
+  execute(id: string, args: unknown, signal: undefined, onUpdate: undefined, ctx: unknown): Promise<RowResult>;
 }
 
 function setKittyEnvironment(): () => void {
@@ -33,21 +35,18 @@ type Mode = "tui" | "print" | "json" | "rpc";
 function context(notifications: string[], mode: Mode = "tui") {
   return {
     mode,
+    cwd: "/workspace/project",
     ui: { notify: (message: string) => notifications.push(message) },
   };
 }
 
-describe("pane-control index", () => {
+describe("pane-control", () => {
   /** Detect a (mocked) kitty backend and return the registered pane tools. */
-  async function registeredTools(): Promise<Map<string, RegisteredTool>> {
+  async function registeredTools(run: Run = async (_cmd, args) => ({
+    stdout: args.includes("ls") ? "[]" : "9\n", stderr: "", code: 0, killed: false,
+  })): Promise<Map<string, RegisteredTool>> {
     const handlers = new Map<string, Handler>();
     const tools = new Map<string, RegisteredTool>();
-    const exec = async (_cmd: string, args: string[]): Promise<ExecResult> => ({
-      stdout: args.includes("ls") ? "[]" : "9\n",
-      stderr: "",
-      code: 0,
-      killed: false,
-    });
     const pi = {
       on(event: string, handler: Handler) {
         handlers.set(event, handler);
@@ -55,10 +54,9 @@ describe("pane-control index", () => {
       registerTool(tool: RegisteredTool) {
         tools.set(tool.name, tool);
       },
-      exec,
     } as unknown as ExtensionAPI;
 
-    paneControl(pi);
+    paneControl(pi, run);
     await handlers.get("session_start")!({}, context([], "tui"));
     await new Promise<void>((resolve) => setImmediate(resolve));
     return tools;
@@ -105,6 +103,37 @@ describe("pane-control index", () => {
     }
   });
 
+  test("limits large pane reads, listings, and subprocess errors", async () => {
+    const restoreEnvironment = setKittyEnvironment();
+    try {
+      const large = "x".repeat(100_000) + "last";
+      const listing = JSON.stringify([{ tabs: [{ windows: [{ id: 1, title: large }, { id: 2 }] }] }]);
+      const tools = await registeredTools(async (_cmd, args, options) => {
+        assert.equal(options?.cwd, "/workspace/project");
+        const failed = args.includes("id:2");
+        return { stdout: args.includes("ls") ? listing : large, stderr: failed ? large : "", code: failed ? 1 : 0, killed: false };
+      });
+      const call = (name: string, args: unknown) => tools.get(name)!.execute("id", args, undefined, undefined, context([]));
+      const check = (message: string) => {
+        assert.match(message, /\[output truncated\]/);
+        assert.ok(Buffer.byteLength(message) <= DEFAULT_MAX_BYTES + 64);
+      };
+      for (const [name, args] of [["pane_read", { pane_id: "1", scrollback: true }], ["pane_list", {}]] as const) {
+        const result = await call(name, args);
+        const { text } = result.content[0] as { text: string };
+        check(text);
+        if (name === "pane_list") assert.match(text, /"2"/);
+      }
+      await assert.rejects(call("pane_read", { pane_id: "2" }), (error: Error) => {
+        assert.match(error.message, /get-text failed \(exit 1\)/);
+        check(error.message);
+        return true;
+      });
+    } finally {
+      restoreEnvironment();
+    }
+  });
+
   test("skips probe, tools, and notification for headless session starts", async () => {
     const restoreEnvironment = setKittyEnvironment();
     try {
@@ -124,10 +153,9 @@ describe("pane-control index", () => {
           registerTool(tool: unknown) {
             registered.push(tool);
           },
-          exec,
         } as unknown as ExtensionAPI;
 
-        paneControl(pi);
+        paneControl(pi, exec);
         await handlers.get("session_start")!({}, context(notifications, mode));
         await new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -158,10 +186,9 @@ describe("pane-control index", () => {
         registerTool(tool: unknown) {
           registered.push(tool);
         },
-        exec,
       } as unknown as ExtensionAPI;
 
-      paneControl(pi);
+      paneControl(pi, exec);
       await handlers.get("session_start")!({}, context(notifications, "tui"));
       await handlers.get("session_shutdown")!({});
       resolveExec({ stdout: "[]", stderr: "", code: 0, killed: false });
