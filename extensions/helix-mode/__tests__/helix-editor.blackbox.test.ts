@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { TuiAltScreen, type Terminal } from "@earendil-works/pi-tui";
 
 import {
   createEditor,
@@ -9,6 +10,7 @@ import {
   press,
   renderBody,
   repeatKey,
+  stripAnsiAndCursor,
   typeText,
 } from "./test-harness.js";
 
@@ -132,6 +134,41 @@ describe("HelixEditor black-box word wrapping", () => {
 });
 
 describe("HelixEditor black-box edit commands", () => {
+  it("keeps the whole selection highlighted in fullscreen with a software cursor", () => {
+    const noop = () => {};
+    const terminal: Terminal = {
+      columns: 80, rows: 24, kittyProtocolActive: false,
+      start: noop, stop: noop, write: noop, drainInput: async () => {},
+      moveBy: noop, hideCursor: noop, showCursor: noop, clearLine: noop,
+      clearFromCursor: noop, clearScreen: noop, setTitle: noop, setProgress: noop, setProgramStatus: noop,
+    };
+    const tui = new TuiAltScreen(terminal, false);
+    const { editor } = createEditor({ rows: terminal.rows });
+    tui.addChild(editor);
+    tui.setFocus(editor);
+    tui.start();
+    try {
+      for (const direction of ["forward", "backward"]) {
+        editor.setText("abcdef");
+        enterNormal(editor);
+        press(editor, "0");
+        tui.renderNow();
+        if (direction === "backward") repeatKey(editor, "l", 3);
+        press(editor, "v");
+        repeatKey(editor, direction === "forward" ? "l" : "h", 3);
+        tui.renderNow();
+        const line = tui.getScreenLines().find((row) => stripAnsiAndCursor(row).includes("abcdef"));
+        assert.ok(line);
+        const highlighted = [...line.matchAll(/\x1b\[7m([^\x1b]*)/g)].map(([, text]) => text).join("");
+        assert.equal(highlighted, "abcd", direction);
+        press(editor, "d");
+        assert.equal(editor.getText(), "ef");
+      }
+    } finally {
+      tui.stop();
+    }
+  });
+
   it("preserves long pastes through indent, unindent, and selection changes until submission", () => {
     const { editor } = createEditor();
     const first = "payload one\n".repeat(11);

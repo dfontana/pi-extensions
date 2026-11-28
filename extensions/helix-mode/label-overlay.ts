@@ -250,6 +250,8 @@ function highlightRangeDirect(
  * Matches: \x1b[m  \x1b[0m  \x1b[27m  \x1b[0;...m  any combo containing 0 or 27.
  */
 function resetsHighlight(raw: string): boolean {
+  // Pi resolves its fake-cursor end marker to SGR 27 after this pass.
+  if (raw === "\x1b_pi:/fc\x07") return true;
   const m = raw.match(/^\x1b\[([0-9;]*)m$/);
   if (!m) return false;
   return m[1]!.split(";").some(p => p === "" || p === "0" || p === "27");
