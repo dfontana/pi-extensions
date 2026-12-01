@@ -33,7 +33,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { decodeKittyPrintable, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { AuthError, authInteractive, clearOAuthCredentials } from "./auth.ts";
-import { GLOBAL_CONFIG_FILE, identity, loadServers } from "./config.ts";
+import { GLOBAL_CONFIG_FILE, identity, loadServers, transportKind, type ServerDef } from "./config.ts";
 import {
   consumeEnabledSnapshot,
   MCP_ENABLED_SNAPSHOT_ENV,
@@ -41,6 +41,7 @@ import {
   serializeEnabledSnapshot,
 } from "./handoff.ts";
 import { Manager, type McpEnabledSnapshot, type ServerState } from "./manager.ts";
+import { digest, offerPanel, plain, type Row as PanelRow, type Terminal } from "../shared/management-panel.ts";
 import { registerSubagentEnvironmentProvider } from "../subagent/environment.ts";
 import {
   compactRow,
@@ -56,6 +57,7 @@ import {
 
 interface Runtime {
   manager: Manager;
+  authorize: typeof authInteractive;
   ui?: ExtensionUIContext;
   /** Record the enabled set as a session entry when it changed since the last record. */
   persist(): void;
@@ -262,6 +264,11 @@ function updateFooter(runtime: Runtime): void {
     "mcp",
     total ? runtime.ui.theme.fg("muted", `mcp ${runtime.manager.enabled.size}/${total}`) : undefined,
   );
+}
+
+function setMembership(runtime: Runtime, name: string, enabled: boolean) {
+  if (enabled) runtime.manager.enabled.add(name); else runtime.manager.enabled.delete(name);
+  updateFooter(runtime);
 }
 
 /** Resolve a bare or qualified tool reference across enabled servers. */
@@ -531,13 +538,10 @@ async function openPanel(runtime: Runtime, ctx: ExtensionCommandContext): Promis
     };
 
     const restart = async (name: string) => {
-      // Clear any auth latch so Shift+R is not blocked by a prior automatic failure.
-      manager.clearAuthLatch(name);
-      manager.enabled.add(name);
       busy.set(name, "connecting…");
       tui.requestRender();
       try {
-        await manager.connect(name);
+        await restartServer(runtime,name);
         busy.delete(name); // success: clear status immediately
       } catch (e) {
         busy.set(name, `✗ ${oneLine(String((e as Error)?.message ?? e)).slice(0, 40)}`);
@@ -561,9 +565,7 @@ async function openPanel(runtime: Runtime, ctx: ExtensionCommandContext): Promis
         else if (matchesKey(data, Key.space) || matchesKey(data, Key.enter)) {
           const name = selectedName();
           if (name) {
-            if (manager.enabled.has(name)) manager.enabled.delete(name);
-            else manager.enabled.add(name);
-            updateFooter(runtime);
+            setMembership(runtime, name, !manager.enabled.has(name));
           }
         } else if (matchesKey(data, Key.shift("r"))) {
           const name = selectedName();
@@ -584,38 +586,59 @@ async function openPanel(runtime: Runtime, ctx: ExtensionCommandContext): Promis
   if (result?.auth) await runAuth(runtime, ctx, result.auth);
 }
 
-async function runAuth(runtime: Runtime, ctx: ExtensionCommandContext, name: string): Promise<void> {
-  const { manager } = runtime;
-  const def = manager.servers.get(name);
-  if (!def?.url) {
-    ctx.ui.notify(`"${name}" is not an HTTP/OAuth server.`, "warning");
-    return;
-  }
-  // Shift+A means *re*-authenticate: clear credentials, clear any auth latch,
-  // then run a fresh interactive flow.
-  await manager.disconnect(name);
-  manager.clearAuthLatch(name);
+async function restartServer(runtime: Runtime, name: string, enabled?: () => void, signal?: AbortSignal) {
+  runtime.manager.clearAuthLatch(name);
+  runtime.manager.enabled.add(name);
+  enabled?.();
+  await runtime.manager.connect(name,signal);
+}
+
+async function reauthorize(runtime: Runtime, def: ServerDef, flow: {
+  authenticate(): Promise<boolean>;
+  current?(): boolean;
+  enabled?(): void;
+  clearFailed?(error: unknown): void;
+  signal?: AbortSignal;
+}): Promise<Terminal> {
+  const {manager} = runtime;
+  const current = () => !flow.signal?.aborted && (flow.current?.() ?? true);
+  if (!current()) return 'noChange';
+  await manager.disconnect(def.name);
+  if (!current()) return 'partial';
+  manager.clearAuthLatch(def.name);
+  try { await clearOAuthCredentials(def, manager.authStorage); }
+  catch (e) { flow.clearFailed?.(e); return 'unknown'; }
   try {
-    await clearOAuthCredentials(def, manager.authStorage);
-  } catch (error) {
-    ctx.ui.notify(`"${name}" credential clearing failed: ${error instanceof Error ? error.message : String(error)}`, "error");
-    return;
-  }
-  const ok = await ctx.ui.custom<boolean>((tui, theme, _kb, done) => {
-    const loader = new BorderedLoader(tui, theme, `Re-authorizing "${name}" — a browser window should open…`);
-    loader.onAbort = () => done(false);
-    authInteractive(def, { signal: loader.signal, storage: manager.authStorage })
-      .then(() => done(true))
-      .catch((e) => (ctx.ui.notify(`"${name}" auth failed: ${(e as Error).message}`, "error"), done(false)));
-    return loader;
-  });
-  if (ok) {
-    manager.enabled.add(name);
+    if (!current() || !await flow.authenticate() || !current()) return 'partial';
+    setMembership(runtime,def.name,true);
     runtime.persist();
-    await manager.connect(name).catch(() => {});
-    updateFooter(runtime);
-    ctx.ui.notify(`"${name}" authenticated ✓`, "info");
+    flow.enabled?.();
+    if (!current()) return 'partial';
+    await manager.connect(def.name,flow.signal);
+    return current() ? 'succeeded' : 'partial';
+  } catch { return 'partial'; } // credentials may already have been deleted
+}
+
+async function runAuth(runtime: Runtime, ctx: ExtensionCommandContext, name: string): Promise<void> {
+  const def = runtime.manager.servers.get(name);
+  if (!def?.url) {
+    ctx.ui.notify(`"${name}" is not an HTTP/OAuth server.`, "warning"); return;
   }
+  let authenticated = false;
+  const outcome = await reauthorize(runtime,def,{
+    enabled: () => { authenticated = true; },
+    clearFailed: error => ctx.ui.notify(`"${name}" credential clearing failed: ${error instanceof Error ? error.message : String(error)}`, "error"),
+    authenticate: () => ctx.ui.custom<boolean>((tui, theme, _kb, done) => {
+      const loader = new BorderedLoader(tui, theme, `Re-authorizing "${name}" — a browser window should open…`);
+      loader.onAbort = () => done(false);
+      runtime.authorize(def, {signal:loader.signal,storage:runtime.manager.authStorage})
+        .then(() => done(true))
+        .catch(e => (ctx.ui.notify(`"${name}" auth failed: ${(e as Error).message}`, "error"), done(false)));
+      return loader;
+    }),
+  });
+  if (outcome === 'succeeded') ctx.ui.notify(`"${name}" authenticated ✓`,"info");
+  else if (authenticated) ctx.ui.notify(`"${name}" authenticated but reconnect failed.`,"warning");
 }
 
 // ---- registration ----------------------------------------------------------
@@ -678,7 +701,7 @@ function registerMcpTool(pi: ExtensionAPI, runtime: Runtime, configuredServers: 
   });
 }
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, authorize = authInteractive) {
   pi.registerFlag("mcp", {
     description: "Comma-separated MCP server names to enable (an empty value selects none)",
     type: "string",
@@ -687,7 +710,7 @@ export default function (pi: ExtensionAPI) {
   /** Enabled set most recently recorded on (or restored from) the active branch. */
   let recordedKey = "";
   const runtime: Runtime = {
-    manager: new Manager(),
+    manager: new Manager(), authorize,
     persist() {
       const key = enabledKey(runtime.manager.enabled);
       if (key === recordedKey) return;
@@ -735,7 +758,58 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  let generation = 0, scope = new AbortController();
+  function advanceScope() { generation++; scope.abort(); scope = new AbortController(); }
+  const panel = offerPanel(pi, "mcp", import.meta.url, ctx => {
+    const manager = runtime.manager, configured = loadServers(ctx.cwd);
+    // Do not call state/toolCount: even their cache fallback memoizes metadata.
+    const rows = manager.list().map((name): PanelRow => {
+      const enabled = manager.enabled.has(name), target = configured.servers.get(name), def = manager.servers.get(name)!;
+      const valid = !configured.errors.length && target && digest(target) === digest(def);
+      const epoch = generation, scopeSignal = scope.signal, originalLeaf = ctx.sessionManager.getLeafId(), kind = transportKind(def);
+      let leaf = originalLeaf, membership = enabled;
+      const current = () => {
+        const now = loadServers(ctx.cwd), selected = now.servers.get(name);
+        return generation === epoch && leaf === ctx.sessionManager.getLeafId() && manager.enabled.has(name) === membership &&
+          manager.servers.get(name) === def && !now.errors.length && !!selected && digest(selected) === digest(def);
+      };
+      const recordEnabled = () => { membership = true; leaf = ctx.sessionManager.getLeafId(); };
+      const id = digest(name).slice(0,32), label = plain(name), state = enabled ? "Enabled" : "Off";
+      const row: PanelRow = {id, label, state, actions:[{direct:true, actionRef:(enabled ? "off." : "on.") + id, label:enabled ? "Disable" : "Enable",
+        disabledReason:valid ? undefined : "Configuration changed; reload in Pi",
+        review:{change:plain(`${enabled ? "Disable" : "Enable"} access to one MCP server: ${name}`),
+          location:enabled ? "Current session branch; does not disconnect" : "Current session branch; connects only on demand"},
+        run() { setMembership(runtime,name,!enabled); runtime.persist(); return "succeeded"; }
+      }]};
+      const disabledReason = valid ? undefined : 'Configuration changed; reload in Pi';
+      if (kind !== 'invalid') row.actions!.push({actionRef:'restart.' + id, key:'R', label:'Restart', disabledReason,
+        review:{change:kind === 'stdio' ? 'Enable one server, retry its configured process and refresh tool metadata; the process may use the network.' :
+          'Enable one server, retry its network connection and refresh tool metadata; authentication may open a browser and write credentials.',
+          location:plain(`Current session and shared tool cache: ${name}`)},
+        async run(signal,progress) {
+          if (!current()) return 'noChange'; progress('working');
+          const lifetime = AbortSignal.any([signal,scopeSignal]);
+          try { await restartServer(runtime,name,() => { updateFooter(runtime); runtime.persist(); recordEnabled(); },lifetime); }
+          catch { return 'partial'; } // latch, membership or previous connection may already have changed
+          return !lifetime.aborted && current() ? 'succeeded' : 'partial';
+        }});
+      if (kind === 'http' && def.auth === 'oauth') row.actions!.push({actionRef:'auth.' + id, key:'A', label:'Re-authenticate', disabledReason,
+        review:{change:'Disconnect one server, delete its saved credentials, authenticate, enable and reconnect. This may open a browser.',
+          location:plain(`Current session and shared credentials for this endpoint: ${name}`)},
+        async run(signal,progress) {
+          progress('working');
+          const lifetime = AbortSignal.any([signal,scopeSignal]);
+          return reauthorize(runtime,def,{signal:lifetime,current,enabled:recordEnabled,authenticate:async () => {
+            await runtime.authorize(def,{storage:manager.authStorage,signal:lifetime}); return true;
+          }});
+        }});
+      return row;
+    });
+    return {title:"MCP servers", summary:`${manager.enabled.size}/${rows.length} enabled · Use interactive Pi for detailed connection status.`,
+      rows, revision:digest([generation,[...manager.servers],[...configured.servers],configured.errors.length])};
+  });
   pi.on("session_start", async (_event, ctx) => {
+    advanceScope();
     runtime.ui = ctx.ui;
     const { servers, errors } = loadServers(ctx.cwd);
     for (const error of errors) ctx.ui.notify(`mcp: ${error}`, "warning");
@@ -772,14 +846,18 @@ export default function (pi: ExtensionAPI) {
     restoreFromBranch(ctx, explicitNames === undefined && !inheritedSnapshot);
     registerMcpTool(pi, runtime, runtime.manager.list());
     updateFooter(runtime);
+    panel.ready(ctx);
   });
 
   pi.on("session_tree", async (_event, ctx) => {
+    advanceScope();
     runtime.ui = ctx.ui;
     restoreFromBranch(ctx, true);
   });
 
   pi.on("session_shutdown", async () => {
+    advanceScope();
+    panel.dispose();
     unregisterEnvironmentProvider();
     runtime.ui?.setStatus("mcp", undefined);
     runtime.ui = undefined;

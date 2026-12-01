@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { panelBus, prepare, apply } from '../shared/panel-harness.ts';
 import todo, { MAX_VISIBLE, REMINDER, REMINDER_TURNS, type TodoState } from "./index.ts";
 
 type Handler = (event: any, ctx: any) => unknown;
@@ -19,7 +20,8 @@ function appendResult(session: SessionManager, details: TodoState) {
 }
 
 /** Nested calls don't append their own tool result message in Pi. */
-function host(session = SessionManager.inMemory()) {
+function host(session = SessionManager.inMemory(), mode = 'tui') {
+  const bus = panelBus();
   const handlers = new Map<string, Handler>();
   const commands = new Map<string, any>();
   let tool: any;
@@ -27,6 +29,8 @@ function host(session = SessionManager.inMemory()) {
   let widget: ((tui: any, theme: any) => any) | undefined;
 
   const pi = {
+    events: bus.events,
+    getCommands: () => [{name:"todo",source:"extension",sourceInfo:{path:new URL("./index.ts",import.meta.url).pathname}}],
     on: (event: string, handler: Handler) => handlers.set(event, handler),
     registerTool: (def: any) => (tool = def),
     registerCommand: (name: string, def: any) => commands.set(name, def),
@@ -35,10 +39,13 @@ function host(session = SessionManager.inMemory()) {
   todo(pi);
 
   const ctx = {
-    mode: "tui",
+    mode,
     sessionManager: session,
     ui: {
-      setWidget: (_key: string, factory: any) => (widget = factory),
+      setWidget: (_key: string, factory: typeof widget) => {
+        assert.equal(mode, "tui", "only the TUI may publish or clear a Todo widget");
+        widget = factory;
+      },
       notify: (msg: string) => notes.push(msg),
     },
   };
@@ -47,6 +54,7 @@ function host(session = SessionManager.inMemory()) {
 
   return {
     session,
+    probe: bus.probe,
     notes,
     fire,
     async call(params: any): Promise<{ content: { text: string }[]; details: TodoState }> {
@@ -68,6 +76,36 @@ function host(session = SessionManager.inMemory()) {
 const statuses = (s: TodoState) => s.tasks.map((t) => `${t.id}:${t.status}`);
 
 describe("todo", () => {
+  test('RPC offers a bounded native panel with reviewed removal and never calls setWidget', async () => {
+    const h = host(SessionManager.inMemory(), 'rpc');
+    assert.deepEqual(h.probe(), []); await h.fire('session_start');
+    const [b] = h.probe(); assert.equal(h.probe()[0],b);
+    assert.equal(b.sourcePath,new URL('./index.ts',import.meta.url).pathname);
+    await h.call({create:Array.from({length:12},(_,i) => ({subject:`Task ${i}`,description:'PRIVATE'}))});
+    await h.fire('session_tree');
+    const old = prepare(b,'clear');
+    await h.call({update:[{id:1,status:'completed'}]});
+    assert.equal(b.validate(old),false); assert.equal(await apply(b,old),'noChange');
+    const leaf = h.session.getLeafId();
+    const snapshot = b.snapshot();
+    assert.equal(snapshot.rows.length, MAX_VISIBLE);
+    assert.match(snapshot.summary!, /2 more/);
+    assert.doesNotMatch(JSON.stringify([snapshot,old]),/PRIVATE/);
+    assert.match((await h.call({})).content[0].text, /#1 \[completed\] Task 0/);
+    const shortcuts = b.snapshot().actions;
+    assert.deepEqual(Object.fromEntries(shortcuts.map(a => [a.key,a.actionRef])), {D:'completed', C:'clear'});
+    assert.ok(shortcuts.every(a => !("direct" in a)));
+    const done = prepare(b,'completed'); assert.deepEqual(done.review,{change:'Remove 1 completed task',location:'Todo list on the current branch'});
+    assert.equal(h.session.getLeafId(),leaf);
+    assert.equal(await apply(b,done),'succeeded'); assert.equal(await apply(b,done),'noChange');
+    assert.deepEqual((await h.call({})).details.tasks.map(t => t.id), Array.from({length:11},(_,i) => i + 2));
+    const clear = prepare(b,'clear'); assert.deepEqual(clear.review,{change:'Remove 11 tasks (entire list)',location:'Todo list on the current branch'});
+    assert.equal(await apply(b,clear),'succeeded');
+    assert.deepEqual(b.snapshot().rows, []);
+    assert.equal((await h.call({create:[{subject:'Next'}]})).details.tasks[0].id,13);
+    await h.fire('session_shutdown'); assert.deepEqual(h.probe(),[]); assert.throws(() => b.snapshot());
+  });
+
   test("creates and updates tasks in one batch and echoes the full list", async () => {
     const h = host();
     const r1 = await h.call({ create: [{ subject: "Write tests", description: "cover edge cases" }, { subject: "Ship" }] });

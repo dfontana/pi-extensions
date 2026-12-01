@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { validateToolArguments } from "@earendil-works/pi-ai";
+import { apply, panelBus, prepare } from "../shared/panel-harness.ts";
 import { plainTheme, renderRow, textResult, type RowFlags } from "../shared/render-harness.ts";
 
 const testAgentDir = mkdtempSync(join(tmpdir(), "mcp-agent-"));
@@ -16,6 +17,7 @@ const { collectSubagentEnvironment } = await import("../subagent/environment.ts"
 const { default: mcpExtension, MCP_ACTIONS, MCP_ENABLED_ENTRY } = await import("./index.ts");
 
 interface Binding {
+  probe: ReturnType<typeof panelBus>["probe"];
   tool: {
     name: string;
     description: string;
@@ -51,14 +53,19 @@ afterEach(async () => {
   }
 });
 
-function bind(entries: SessionEntry[] = [], flagValues: Record<string, string | boolean> = {}): Binding {
+type Authorize = Parameters<typeof mcpExtension>[1];
+function bind(entries: SessionEntry[] = [], flagValues: Record<string, string | boolean> = {}, authorize?: Authorize): Binding {
+  const bus = panelBus();
   const binding: Partial<Binding> = {
+    probe: bus.probe,
     commands: new Map(),
     events: new Map(),
     flags: new Map(),
     entries,
   };
   const api = {
+    events: bus.events,
+    getCommands: () => [{name:"mcp",source:"extension",sourceInfo:{path:new URL("./index.ts",import.meta.url).pathname}}],
     registerTool(value: Binding["tool"]) {
       binding.tool = value;
     },
@@ -78,7 +85,7 @@ function bind(entries: SessionEntry[] = [], flagValues: Record<string, string | 
       entries.push({ type: "custom", customType, data });
     },
   } as unknown as ExtensionAPI;
-  mcpExtension(api);
+  mcpExtension(api, authorize);
   assert.ok(binding.tool, "the extension registers its MCP tool");
   bindings.push(binding as Binding);
   return binding as Binding;
@@ -236,6 +243,49 @@ describe("mcp index", () => {
       else process.env[MCP_ENABLED_SNAPSHOT_ENV] = previous;
     }
   });
+
+  it("native membership persists and updates the footer without opening a connection", async () => {
+    const raw = JSON.stringify({mcpServers:{work:{url:"https://PRIVATE.invalid",bearerToken:"SECRET"}}});
+    const counts: string[] = [];
+    const {binding,ctx,entries,cwd} = await session(raw,{...ui,setStatus:(_:string,s:string) => counts.push(s)});
+    ctx.mode = "rpc"; ctx.sessionManager.getLeafId = () => String(entries.length);
+    await binding.events.get("session_start")!({},ctx);
+    const [b] = binding.probe(); const row = () => b.snapshot().rows[0];
+    assert.deepEqual(row().actions.map(a => a.key),[undefined,'R']);
+    assert.deepEqual(row().actions.filter(a => a.direct).map(a => a.label),["Enable"]);
+    const enable = prepare(b,row().actions[0].actionRef);
+    assert.deepEqual(enable.review,{change:"Enable access to one MCP server: work",location:"Current session branch; connects only on demand"});
+    assert.doesNotMatch(JSON.stringify([b.snapshot(),enable]),/SECRET|PRIVATE/);
+    assert.equal(await apply(b,enable),"succeeded"); assert.equal(entries.length,1); assert.match(counts.at(-1)!,/1\/1/);
+    const disable = prepare(b,row().actions[0].actionRef);
+    writeFileSync(join(cwd,".mcp.json"),raw.replace("SECRET","CHANGED"));
+    assert.equal(await apply(b,disable),"noChange"); assert.equal(entries.length,1);
+  });
+
+  for (const scenario of ['stdio restart','http restart','reauthorize','clear failed','auth failed','config changed during auth','reconnect failed'] as const) {
+    it(`native recovery with private fakes: ${scenario}`,async t => {
+      const {Manager} = await import('./manager.ts'); const {defaultAuthStorage} = await import('./auth-storage.ts');
+      const restart = scenario.endsWith('restart'), trace:string[] = [];
+      const def = scenario === 'stdio restart' ? {command:'NEVER_EXECUTED'} : {url:'https://PRIVATE.invalid',auth:'oauth',oauth:{clientSecret:'SECRET'}};
+      let cwd = '';
+      const host = await session(JSON.stringify({mcpServers:{work:def}}),ui,[],{},async () => {
+        trace.push('private auth'); if (scenario === 'auth failed') throw Error('SECRET');
+        if (scenario === 'config changed during auth') writeFileSync(join(cwd,'.mcp.json'),'{}');
+      });
+      cwd = host.cwd; host.ctx.mode='rpc'; host.ctx.sessionManager.getLeafId = () => String(host.entries.length);
+      await host.binding.events.get('session_start')!({},host.ctx);
+      t.mock.method(Manager.prototype,'disconnect',async () => { trace.push('disconnect'); });
+      t.mock.method(Manager.prototype,'connect',async () => { trace.push('connect'); if (scenario === 'reconnect failed') throw Error('SECRET'); return []; });
+      t.mock.method(defaultAuthStorage,'update',async () => {trace.push('clear'); if (scenario === 'clear failed') throw Error('SECRET');});
+      const [b] = host.binding.probe(); const a = b.snapshot().rows[0].actions.find(a => a.key === (restart ? 'R' : 'A'))!;
+      assert.ok(a && !a.direct && !a.disabledReason); const plan = prepare(b,a.actionRef);
+      assert.deepEqual(trace,[]); assert.doesNotMatch(JSON.stringify([b.snapshot(),plan]),/SECRET|PRIVATE|NEVER_EXECUTED/);
+      const result = await apply(b,plan);
+      assert.deepEqual(trace,restart ? ['connect'] : scenario === 'clear failed' ? ['disconnect','clear'] :
+        scenario === 'auth failed' || scenario === 'config changed during auth' ? ['disconnect','clear','private auth'] : ['disconnect','clear','private auth','connect']);
+      assert.equal(result,restart || scenario === 'reauthorize' ? 'succeeded' : scenario === 'clear failed' ? 'unknown' : 'partial');
+    });
+  }
 
   it("notifies credential clearing failures on Shift+A without opening an auth loader", async () => {
     const { defaultAuthStorage } = await import("./auth-storage.ts");
@@ -804,12 +854,13 @@ async function session(
   contextUi: object = ui,
   entries: SessionEntry[] = [],
   flagValues: Record<string, string | boolean> = {},
+  authorize?: Authorize,
 ) {
   const cwd = mkdtempSync(join(tmpdir(), "mcp-session-"));
   sessionDirs.push(cwd);
   if (typeof config === "string") writeFileSync(join(cwd, ".mcp.json"), config);
   else writeServerConfig(cwd, config);
-  const binding = bind(entries, flagValues);
+  const binding = bind(entries, flagValues, authorize);
   const ctx = context(cwd, contextUi, () => entries);
   const start = binding.events.get("session_start");
   assert.ok(start, "the extension registers session_start");

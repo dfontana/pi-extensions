@@ -236,6 +236,8 @@ function mergeConfigs(
 
 export interface LoadConfigResult {
   config: MarketplaceConfig;
+  /** Exact file that supplied each visible entry, using the same merge order as config. */
+  definitions: Map<string, string>;
   /** Path to global config, if it was found and loaded. */
   globalPath: string | null;
   /** Path to project config, if it was found and loaded. */
@@ -255,6 +257,7 @@ export function loadConfig(cwd: string): LoadConfigResult {
   const projectPath = join(cwd, CONFIG_DIR_NAME, "marketplace-config.json");
 
   let config: MarketplaceConfig = { ...DEFAULT_CONFIG };
+  const definitions = new Map<string, string>();
   let foundGlobal: string | null = null;
   let foundProject: string | null = null;
 
@@ -262,6 +265,7 @@ export function loadConfig(cwd: string): LoadConfigResult {
     const raw = readJson(globalPath);
     const validated = validateConfig(raw, globalPath);
     config = mergeConfigs(config, validated);
+    for (const entry of validated.marketplaces ?? []) definitions.set(entry.name, globalPath);
     foundGlobal = globalPath;
   }
 
@@ -269,10 +273,11 @@ export function loadConfig(cwd: string): LoadConfigResult {
     const raw = readJson(projectPath);
     const validated = validateConfig(raw, projectPath);
     config = mergeConfigs(config, validated);
+    for (const entry of validated.marketplaces ?? []) definitions.set(entry.name, projectPath);
     foundProject = projectPath;
   }
 
-  return { config, globalPath: foundGlobal, projectPath: foundProject };
+  return { config, definitions, globalPath: foundGlobal, projectPath: foundProject };
 }
 
 /**

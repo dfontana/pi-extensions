@@ -1,6 +1,6 @@
 # todo
 
-A minimal task list for the agent, stored in the pi session and shown in a widget above the editor.
+A minimal task list for the agent, stored in the Pi session.
 
 ## Configuration
 
@@ -18,7 +18,7 @@ None.
   - Statuses: `pending` → `in_progress` → `completed`; `deleted` removes a task.
   - Creates apply before updates. A completion-only update (`{ id, status: "completed" }`) to a missing task is silently ignored. Other unknown ids and empty subjects fail the whole call without changes.
   - A call with no arguments returns the current list.
-- **Widget** — header with done / in progress / open counts, then up to 10 tasks: `✔` completed (dim, struck through), a spinner for in progress, `◻` pending. Over 10, the oldest completed tasks are hidden first, then `… and N more`. Descriptions are agent-only.
+- **Pi TUI widget** — above the editor, a header with done / in progress / open counts, then up to 10 tasks: `✔` completed (dim, struck through), a spinner for in progress, `◻` pending. Over 10, the oldest completed tasks are hidden first, then `… and N more`. Descriptions are agent-only.
 - **Auto-clear** — if every task is completed when you send your next prompt, the list is cleared.
 - **Reminder** — while open tasks exist and `todo` has gone unused for 4 turns, one hidden `<system-reminder>` is appended to the next model request (not saved to the session). It fires again only after the tool is used.
 - **`/todo clear`** removes all tasks; **`/todo completed`** removes completed tasks.
@@ -26,3 +26,9 @@ None.
 ## Storage
 
 Task changes append a `todo` custom session entry, including changes made by nested tool calls. On session start and `/tree` navigation, the latest snapshot on the active branch is restored. Older sessions' tool-result snapshots are still read. Clearing the list does not reuse IDs on that branch. Nothing is written outside the session.
+
+## Optional native panel
+
+Todo does not publish a widget in Pi RPC mode. In Demi, open the native `/todo` panel from the command picker to see counts and up to ten public task subjects, IDs and statuses, with overflow indicated. **Shift+D** removes completed tasks; **Shift+C** clears all tasks. Both affect the entire current branch, including hidden rows, without a confirmation prompt. Each successful action appends one normal Todo entry and retains the next ID.
+
+Demi automatically discovers the loaded extension’s `todo` panel in RPC sessions. No owner configuration is needed. See [native panel discovery](../shared/management-panel.md).

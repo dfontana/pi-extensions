@@ -4,8 +4,8 @@
  * - One `todo` tool creates and updates tasks in a single call.
  * - Mutations append a `todo` custom entry, even for nested calls with no tool
  *   result in the session. State follows the active branch.
- * - A widget above the editor shows up to 10 tasks; a list whose tasks are
- *   all completed clears itself when the user sends the next prompt.
+ * - In the TUI, a widget above the editor shows up to 10 tasks. A list whose
+ *   tasks are all completed clears itself when the user sends the next prompt.
  * - While open tasks exist and the tool has gone unused for a few turns, one
  *   transient reminder is appended to the next model request.
  */
@@ -14,6 +14,8 @@ import { StringEnum, Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { compactRow, SPINNER_FRAMES, summary } from "../shared/tool-row.ts";
+
+import { digest, offerPanel, plain, type Choice } from "../shared/management-panel.ts";
 
 export type TaskStatus = "pending" | "in_progress" | "completed";
 
@@ -214,6 +216,13 @@ export default function (pi: ExtensionAPI) {
   let turnsSinceUse = 0;
   let reminded = false;
 
+  function summaryView() {
+    const { done, active, open } = counts(state.tasks);
+    const rows = visibleTasks(state.tasks).map(t => ({ id: String(t.id), label: plain(t.subject), state: t.status }));
+    const more = state.tasks.length - rows.length;
+    return { rows, summary: `${open} pending · ${active} in progress · ${done} completed${more ? ` · ${more} more not shown` : ''}` };
+  }
+
   function show(ctx: ExtensionContext) {
     if (ctx.mode !== "tui") return;
     if (state.tasks.length === 0) {
@@ -236,9 +245,26 @@ export default function (pi: ExtensionAPI) {
     show(ctx);
   }
 
-  pi.on("session_start", async (_event, ctx) => restore(ctx));
+  function remove(kind: 'completed' | 'clear', ctx: ExtensionContext) {
+    const tasks = kind === 'clear' ? [] : state.tasks.filter(t => t.status !== 'completed');
+    const count = state.tasks.length - tasks.length;
+    commit({ ...state, tasks }, ctx);
+    return count;
+  }
+  const panel = offerPanel(pi, NAME, import.meta.url, ctx => {
+    const actions = (['completed', 'clear'] as const).map((kind): Choice => {
+      const count = kind === 'clear' ? state.tasks.length : counts(state.tasks).done;
+      const label = kind === 'clear' ? 'Clear all tasks' : 'Remove completed tasks';
+      return { actionRef: kind, label, key: kind === 'clear' ? 'C' : 'D', disabledReason: count ? undefined : 'No matching tasks',
+        review: { change: `Remove ${count} ${kind === 'completed' ? 'completed ' : ''}task${count === 1 ? '' : 's'}${kind === 'clear' ? ' (entire list)' : ''}`, location: 'Todo list on the current branch' },
+        run() { remove(kind, ctx); return 'succeeded'; } };
+    });
+    return { title: 'Todo', ...summaryView(), actions, revision: digest(state) };
+  });
+  pi.on("session_start", async (_event, ctx) => { restore(ctx); panel.ready(ctx); });
   pi.on("session_tree", async (_event, ctx) => restore(ctx));
   pi.on("session_shutdown", async (_event, ctx) => {
+    panel.dispose();
     if (ctx.mode === "tui") ctx.ui.setWidget(NAME, undefined);
   });
 
@@ -264,7 +290,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: NAME,
     label: "Todo",
-    description: `Track a task list for the current session, shown to the user in a widget. One call can create tasks and update existing ones; the result is always the full current list.
+    description: `Track a task list for the current session, shown in a widget in Pi's TUI. One call can create tasks and update existing ones; the result is always the full current list.
 
 Use it for work with 3+ distinct steps, when the user gives several tasks, or when they ask for a todo list. Skip it for single, trivial, or purely conversational requests.
 
@@ -326,13 +352,10 @@ Creates apply before updates. A completion-only update to a missing id is ignore
     handler: async (args, ctx) => {
       const sub = args.trim();
       if (sub === "clear") {
-        const n = state.tasks.length;
-        commit({ ...state, tasks: [] }, ctx);
+        const n = remove('clear', ctx);
         ctx.ui.notify(`Removed ${n} task${n === 1 ? "" : "s"}`, "info");
       } else if (sub === "completed") {
-        const remaining = state.tasks.filter((t) => t.status !== "completed");
-        const n = state.tasks.length - remaining.length;
-        commit({ ...state, tasks: remaining }, ctx);
+        const n = remove('completed', ctx);
         ctx.ui.notify(`Removed ${n} completed task${n === 1 ? "" : "s"}`, "info");
       } else {
         ctx.ui.notify("Usage: /todo clear | /todo completed", "warning");

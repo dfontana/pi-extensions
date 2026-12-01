@@ -44,7 +44,7 @@ The minimum configuration is:
 
 ## Provides
 
-- `/marketplace` — manager TUI: `↑↓` navigate · `Enter` toggle a plugin on/off · `U` pull the selected marketplace · `Esc` close. Toggles require `/reload` to take effect.
+- `/marketplace` — manager TUI: `↑↓` navigate · `Space` toggle a plugin on/off · `Shift+R` pull the selected marketplace (also from its plugin rows) · `Esc` close. Toggles require `/reload` to take effect.
 - Skill injection — every enabled plugin's `skills/` directory is injected on resource discovery; skills behave exactly like local ones.
 
 ## Special Setup Instructions
@@ -60,3 +60,7 @@ The minimum configuration is:
 - Only **skills** (`skills/*/SKILL.md`) are surfaced. Claude Code `agents/`, `commands/`, `hooks/`, and MCP server configs have no Pi equivalent and are ignored.
 - After a background update or plugin toggle, run `/reload` (or restart Pi) to pick up changes.
 - Plugin `source` paths inside `marketplace.json` that resolve outside the marketplace root are skipped (path-traversal guard, mirroring Claude Code's installer).
+
+## Optional native panel
+
+Demi automatically discovers the loaded extension’s `marketplace` panel. Space enables/disables a plugin in its defining config. Shift+R on a remote marketplace or one of its plugins re-pulls the existing shared checkout using the same Git updater as interactive Pi. It fetches from origin and hard-resets the checkout, potentially discarding local edits; it does not reload Pi. The native action checks the selected checkout/config before writing but does not lock out external Git writers. Use interactive Pi for unsupported layouts. See [native panel discovery](../shared/management-panel.md).

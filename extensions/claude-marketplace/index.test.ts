@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONFIG_DIR_NAME, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import marketplace from "./index.ts";
+import { apply, panelBus, prepare } from "../shared/panel-harness.ts";
 
 interface BoundExtension {
+  probe: ReturnType<typeof panelBus>["probe"];
   handlers: Map<string, (...args: any[]) => unknown>;
   command: { handler: (...args: any[]) => Promise<void> };
   execCalls: number;
@@ -28,7 +30,10 @@ function bind(exec: (...args: any[]) => Promise<unknown>): BoundExtension {
   const notifications: string[] = [];
   const statuses: string[] = [];
 
+  const bus = panelBus();
   const pi = {
+    events: bus.events,
+    getCommands: () => [{name:"marketplace",source:"extension",sourceInfo:{path:new URL("./index.ts",import.meta.url).pathname}}],
     on(event: string, handler: (...args: any[]) => unknown) {
       handlers.set(event, handler);
     },
@@ -45,6 +50,7 @@ function bind(exec: (...args: any[]) => Promise<unknown>): BoundExtension {
 
   assert.ok(command);
   return {
+    probe: bus.probe,
     handlers,
     command,
     get execCalls() {
@@ -65,6 +71,7 @@ function context(cwd: string, mode: "tui" | "rpc", bound: BoundExtension) {
   return {
     cwd,
     mode,
+    sessionManager: {getLeafId: () => null},
     ui: {
       notify: (message: string) => bound.notifications.push(message),
       setStatus: (_id: string, status: string) => bound.statuses.push(status),
@@ -90,6 +97,66 @@ describe("claude-marketplace index", () => {
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     rmSync(agentDir, { recursive: true, force: true });
+  });
+
+  test("native visibility changes only the reviewed definition, never a shadowed global fallback", async () => {
+    const cwd = join(agentDir,"project"), global = join(agentDir,"marketplace-config.json");
+    const local = join(cwd,CONFIG_DIR_NAME,"marketplace-config.json");
+    const cfg = {marketplaces:[{name:"local",source:"/private/fixture",plugins:["one"]}], unrelated:"preserved"};
+    writeConfig(cwd,cfg); writeFileSync(global,JSON.stringify(cfg));
+    const bound = bind(async () => { throw Error("Unexpected process"); });
+    await bound.handlers.get("session_start")!({},context(cwd,"rpc",bound));
+    const [b] = bound.probe();
+    assert.deepEqual(b.snapshot().rows.map(r => r.label),["local","one"]);
+    assert.doesNotMatch(JSON.stringify(b.snapshot()),/private\/fixture/);
+    const action = () => {
+      const choices = b.snapshot().rows[1].actions;
+      assert.deepEqual(choices.map(a => a.direct),[true]);
+      return prepare(b,choices[0].actionRef);
+    };
+    const hide = action(); assert.deepEqual(hide.review,{change:"Disable one plugin: one",location:"Project marketplace config (reload manually): local"});
+    assert.equal(await apply(b,hide),"succeeded");
+    assert.deepEqual(JSON.parse(readFileSync(local,"utf8")),{...cfg,marketplaces:[{...cfg.marketplaces[0],disabledPlugins:["one"]}]});
+    assert.equal(await apply(b,action()),"succeeded");
+    assert.deepEqual(JSON.parse(readFileSync(local,"utf8")),cfg);
+    const stale = action(); rmSync(local); assert.equal(await apply(b,stale),"noChange");
+    assert.equal(readFileSync(global,"utf8"),JSON.stringify(cfg)); assert.equal(action().review.location,"Global marketplace config (reload manually): local");
+    assert.equal(bound.execCalls,0);
+  });
+
+  test('remote R on either row runs the reviewed updater; a config change after fetch prevents reset', async () => {
+    const cwd = join(agentDir,'project'), dest = join(agentDir,'marketplace-cache','catalog'), source = 'https://PRIVATE.invalid/repo';
+    const config = {marketplaces:[{name:'catalog',source,plugins:['one']}],updateIntervalHours:0}; writeConfig(cwd,config);
+    mkdirSync(join(dest,'.git'),{recursive:true}); writeFileSync(join(dest,'.git/config'),'fixture'); writeFileSync(join(dest,'.git/HEAD'),'ref: refs/heads/main');
+    const calls:string[] = []; let drift = false;
+    const bound = bind(async (_,args:string[]) => {
+      calls.push(args[0]); if (args[0] === 'fetch') writeFileSync(join(dest,'.git/FETCH_HEAD'),'fixture');
+      if (args[0] === 'fetch' && drift) writeConfig(cwd,{...config,marketplaces:[{...config.marketplaces[0],branch:'changed'}]});
+      return {code:0,killed:false,stdout:args[1] === '--absolute-git-dir' ? join(dest,'.git') : args[0] === 'rev-parse' ? dest : args[0] === 'remote' ? source : '',stderr:''};
+    });
+    await bound.handlers.get('session_start')!({},context(cwd,'rpc',bound)); await new Promise(r => setImmediate(r));
+    const [b] = bound.probe(); const plan = (i:number) => {
+      const a = b.snapshot().rows[i].actions.find(a => a.key === 'R')!; assert.ok(!a.direct && !a.disabledReason);
+      return prepare(b,a.actionRef);
+    };
+    const p = plan(0); assert.equal(calls.length,0); assert.match(p.review.change,/hard-reset/); assert.doesNotMatch(JSON.stringify(p),/PRIVATE/);
+    assert.equal(await apply(b,p),'succeeded'); assert.deepEqual(calls.filter(x => x==='fetch'||x==='reset'),['fetch','reset']);
+    calls.length=0; drift = true; assert.equal(await apply(b,plan(1)),'partial'); assert.ok(!calls.includes('reset'));
+  });
+
+  test('attached plugin row uses Space for membership and shifted R for its marketplace',async () => {
+    const cwd=join(agentDir,'project'), dest = join(agentDir,'marketplace-cache','catalog'); mkdirSync(dest,{recursive:true});
+    writeConfig(cwd,{marketplaces:[{name:'catalog',source:'https://example.invalid/repo',plugins:['one']}],updateIntervalHours:0});
+    const calls:string[]=[]; const bound=bind(async (_,args:string[]) => {calls.push(args[0]); return {code:0,killed:false,stderr:'',stdout:''};});
+    const ctx = context(cwd,'tui',bound); await bound.handlers.get('session_start')!({},ctx); await new Promise(r => setImmediate(r));
+    const saved = () => JSON.parse(readFileSync(join(cwd,CONFIG_DIR_NAME,'marketplace-config.json'),'utf8')).marketplaces[0].disabledPlugins;
+    await bound.command.handler('',{...ctx,ui:{...ctx.ui,custom:async (factory:any) => {
+      const view=factory({requestRender(){}},{},{},()=>{});
+      try { view.handleInput('\u001b[B'); view.handleInput('\r'); view.handleInput('U'); view.handleInput('r');
+        assert.equal(saved(),undefined); assert.deepEqual(calls,[]); view.handleInput(' '); assert.deepEqual(saved(),['one']);
+        view.handleInput('R'); await new Promise(r => setImmediate(r)); assert.deepEqual(calls,['fetch','reset']);
+      } finally {view.dispose();} return true;
+    }}});
   });
 
   test("defers config and clone startup until session_start and uses its cwd", async () => {
