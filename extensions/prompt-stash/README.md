@@ -15,4 +15,5 @@ None.
 
 ## Limitations and Technical details
 
-- One stash slot, held in memory only — it does not survive a restart and is cleared on session start.
+- One stash slot per session, stored as a `prompt-stash` custom session entry (`pi.appendEntry`, excluded from LLM context). Unstashing appends a clearing entry (`{ text: null }`).
+- Survives `/reload`, `/tree` navigation (restored from `sessionManager.getEntries()`), and session resume once the session has been persisted to disk (at least one message sent). Quitting a 0-message session does not create a session file, so an unsent session's stash cannot be resumed after exit.
