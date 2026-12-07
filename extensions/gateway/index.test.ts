@@ -12,27 +12,33 @@ after(() => {
 });
 
 describe("gateway", () => {
-  it("registers existing providers with the gateway, key command, and provider-over-base headers", () => {
+  it("registers each provider against its named gateway with that gateway's key command and layered headers", () => {
     const agentDir = mkdtempSync(join(tmpdir(), "gateway-plugin-agent-"));
     tempDirs.push(agentDir);
     writeFileSync(
       join(agentDir, "gateway.json"),
       JSON.stringify({
-        gateway: "https://private-gateway.example",
-        "key-command": "credential-helper token",
         headers: { "x-common": "shared", "x-overridden": "base" },
+        gateways: {
+          acme: { url: "https://acme.example", "key-command": "acme-helper token" },
+          "acme-b": {
+            url: "https://acme-b.example",
+            "key-command": "acme-b-helper token",
+            headers: { "x-gateway": "acme-b" },
+          },
+        },
         providers: [
           {
             provider: "anthropic",
-            baseUrl: "$GATEWAY",
+            baseUrl: "$acme",
             authHeader: "true",
             headers: { provider: "anthropic", "x-overridden": "provider" },
           },
           {
-            provider: "openai",
-            baseUrl: "$GATEWAY/v1",
+            provider: "google",
+            baseUrl: "$acme-b/v1beta",
             authHeader: "false",
-            headers: { provider: "openai" },
+            headers: { provider: "google" },
           },
         ],
       }),
@@ -54,27 +60,19 @@ describe("gateway", () => {
         {
           provider: "anthropic",
           config: {
-            baseUrl: "https://private-gateway.example",
-            apiKey: "!credential-helper token",
+            baseUrl: "https://acme.example",
+            apiKey: "!acme-helper token",
             authHeader: true,
-            headers: {
-              "x-common": "shared",
-              "x-overridden": "provider",
-              provider: "anthropic",
-            },
+            headers: { "x-common": "shared", "x-overridden": "provider", provider: "anthropic" },
           },
         },
         {
-          provider: "openai",
+          provider: "google",
           config: {
-            baseUrl: "https://private-gateway.example/v1",
-            apiKey: "!credential-helper token",
+            baseUrl: "https://acme-b.example/v1beta",
+            apiKey: "!acme-b-helper token",
             authHeader: false,
-            headers: {
-              "x-common": "shared",
-              "x-overridden": "base",
-              provider: "openai",
-            },
+            headers: { "x-common": "shared", "x-overridden": "base", "x-gateway": "acme-b", provider: "google" },
           },
         },
       ]);
@@ -88,7 +86,7 @@ describe("gateway", () => {
   it("warns and skips registration when the config is invalid", () => {
     const agentDir = mkdtempSync(join(tmpdir(), "gateway-invalid-agent-"));
     tempDirs.push(agentDir);
-    writeFileSync(join(agentDir, "gateway.json"), JSON.stringify({ gateway: "" }));
+    writeFileSync(join(agentDir, "gateway.json"), JSON.stringify({ gateways: {} }));
 
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -109,7 +107,7 @@ describe("gateway", () => {
       sessionStart?.(undefined, { ui: { notify: (message: string) => warnings.push(message) } });
 
       assert.deepEqual(registrations, []);
-      assert.deepEqual(warnings, ["gateway disabled: config: gateway must be a non-empty string"]);
+      assert.deepEqual(warnings, ["gateway disabled: config: gateways must be a non-empty object"]);
     } finally {
       if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = previousAgentDir;

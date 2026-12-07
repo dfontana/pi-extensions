@@ -23,10 +23,10 @@ export default function gateway(pi: ExtensionAPI): void {
       baseUrl: provider.baseUrl,
       // Pi resolves leading-! API keys as shell commands when auth is needed.
       // Keeping that native behavior avoids handling or persisting the secret here.
-      apiKey: `!${config.keyCommand}`,
+      apiKey: `!${provider.keyCommand}`,
       authHeader: provider.authHeader,
-      // Common headers are the base layer; provider-specific values win on key collisions.
-      headers: { ...config.headers, ...provider.headers },
+      // Already merged as common < gateway < provider.
+      headers: provider.headers,
     });
   }
 }

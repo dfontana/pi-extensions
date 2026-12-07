@@ -12,15 +12,24 @@ export const CONFIG_FILE = "gateway.json";
 
 export interface GatewayProviderConfig {
   provider: string;
+  /** Name of the gateway referenced by `$NAME` in the provider's `baseUrl`. */
+  gateway: string;
   baseUrl: string;
+  keyCommand: string;
   authHeader: boolean;
+  /** Fully merged headers: common, then gateway, then provider (later wins). */
+  headers: Record<string, string>;
+}
+
+export interface GatewayDefinition {
+  url: string;
+  keyCommand: string;
   headers: Record<string, string>;
 }
 
 export interface GatewayConfig {
-  gateway: string;
-  keyCommand: string;
   headers: Record<string, string>;
+  gateways: Record<string, GatewayDefinition>;
   providers: GatewayProviderConfig[];
 }
 
@@ -60,15 +69,38 @@ function validateAuthHeader(value: unknown, where: string): ValidationResult<boo
   return { ok: false, error: `config: ${where} must be true or false` };
 }
 
+const GATEWAY_REF = /^\$([A-Za-z0-9_.-]+)(.*)$/s;
+
+function validateGateways(value: unknown): ValidationResult<Record<string, GatewayDefinition>> {
+  if (!isRecord(value) || Object.keys(value).length === 0) {
+    return { ok: false, error: "config: gateways must be a non-empty object" };
+  }
+  const gateways: Record<string, GatewayDefinition> = {};
+  for (const [name, entry] of Object.entries(value)) {
+    const where = `gateways.${name}`;
+    if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
+      return { ok: false, error: `config: gateway name "${name}" may only contain letters, digits, ".", "_", or "-"` };
+    }
+    if (!isRecord(entry)) return { ok: false, error: `config: ${where} must be an object` };
+
+    const url = nonEmptyString(entry.url, `${where}.url`);
+    if (!url.ok) return url;
+    const keyCommand = nonEmptyString(entry["key-command"], `${where}."key-command"`);
+    if (!keyCommand.ok) return keyCommand;
+    const headers = validateHeaders(entry.headers, `${where}.headers`);
+    if (!headers.ok) return headers;
+
+    gateways[name] = { url: url.value.replace(/\/+$/, ""), keyCommand: keyCommand.value, headers: headers.value };
+  }
+  return { ok: true, value: gateways };
+}
+
 function validateConfig(raw: Record<string, unknown>): LoadConfigResult {
-  const gateway = nonEmptyString(raw.gateway, "gateway");
-  if (!gateway.ok) return gateway;
-
-  const keyCommand = nonEmptyString(raw["key-command"], '"key-command"');
-  if (!keyCommand.ok) return keyCommand;
-
   const headers = validateHeaders(raw.headers, "headers");
   if (!headers.ok) return headers;
+
+  const gateways = validateGateways(raw.gateways);
+  if (!gateways.ok) return gateways;
 
   if (!Array.isArray(raw.providers) || raw.providers.length === 0) {
     return { ok: false, error: "config: providers must be a non-empty array" };
@@ -91,6 +123,15 @@ function validateConfig(raw: Record<string, unknown>): LoadConfigResult {
 
     const rawBaseUrl = nonEmptyString(value.baseUrl, `${where}.baseUrl`);
     if (!rawBaseUrl.ok) return rawBaseUrl;
+    const ref = GATEWAY_REF.exec(rawBaseUrl.value);
+    if (!ref) {
+      return { ok: false, error: `config: ${where}.baseUrl must start with $GATEWAY-NAME (e.g. "$my-gateway/v1")` };
+    }
+    const [, gatewayName, suffix] = ref;
+    const gateway = gateways.value[gatewayName];
+    if (!gateway) {
+      return { ok: false, error: `config: ${where}.baseUrl references unknown gateway "${gatewayName}"` };
+    }
 
     const authHeader = validateAuthHeader(value.authHeader, `${where}.authHeader`);
     if (!authHeader.ok) return authHeader;
@@ -100,21 +141,15 @@ function validateConfig(raw: Record<string, unknown>): LoadConfigResult {
 
     providers.push({
       provider: provider.value,
-      baseUrl: rawBaseUrl.value.split("$GATEWAY").join(gateway.value),
+      gateway: gatewayName,
+      baseUrl: gateway.url + suffix,
+      keyCommand: gateway.keyCommand,
       authHeader: authHeader.value,
-      headers: providerHeaders.value,
+      headers: { ...headers.value, ...gateway.headers, ...providerHeaders.value },
     });
   }
 
-  return {
-    ok: true,
-    config: {
-      gateway: gateway.value,
-      keyCommand: keyCommand.value,
-      headers: headers.value,
-      providers,
-    },
-  };
+  return { ok: true, config: { headers: headers.value, gateways: gateways.value, providers } };
 }
 
 /** Load and validate `gateway.json`; a missing file simply disables this extension. */
