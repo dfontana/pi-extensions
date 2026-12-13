@@ -68,6 +68,7 @@ describe("pane-control", () => {
       const paneOpen = (await registeredTools()).get("pane_open");
       assert.ok(paneOpen);
       assert.deepEqual(Object.keys(paneOpen.parameters.properties).sort(), ["command", "direction", "name"]);
+      assert.match(paneOpen.description, /visible.*tui_open/s);
       assert.match(paneOpen.description, /invoking pane's current working directory/);
       assert.match(paneOpen.description, /`cd` after opening/);
       assert.match(paneOpen.description, /does NOT inherit this session's environment variables/);

@@ -1,6 +1,6 @@
 # pane-control
 
-Gives agents tools to open, drive, inspect, and close terminal panes, so they can test interactive or full-screen TUI programs without relying on shell pipes or a human at the keyboard.
+Use `pane_*` only when the user asks to open, inspect, or control a **visible** Kitty or Zellij pane. For private interactive testing use [tui-control](../tui-control/README.md), not a user pane.
 
 ## Configuration
 
@@ -22,7 +22,7 @@ The probes run asynchronously and are cached for the Pi process. If the terminal
 | `pane_close` | Close a pane and stop the process running in it. |
 | `pane_list` | List the current session's panes, including IDs, titles, and commands when available. |
 
-Pane operations are sequential: open a pane, wait for its prompt when necessary, send input, then read its screen. Fresh shells may need a moment to initialize; if input is garbled or absent, read the pane and resend after the prompt is visible. Close any panes you open when finished.
+Pane operations are sequential. Wait for a fresh shell's prompt before sending input.
 
 ## Limitations and technical details
 

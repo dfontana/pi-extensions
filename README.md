@@ -31,18 +31,19 @@ Each extension has its own README covering configuration, provided tools/command
 | [mcp](extensions/mcp/README.md) | Lean MCP client: `.mcp.json` servers behind a single `mcp` proxy tool, `/mcp` panel |
 | [no-git-for-jj](extensions/no-git-for-jj/README.md) | Blocks `git` commands in jj repos, suggesting the `jj` equivalent |
 | [notify](extensions/notify/README.md) | Bell, desktop notification, and Zellij tab dot when Pi is ready for input |
-| [pane-control](extensions/pane-control/README.md) | Multiplexing tools for opening, driving, reading, and closing Kitty or Zellij panes |
+| [pane-control](extensions/pane-control/README.md) | Control visible Kitty or Zellij panes when the user asks for a real terminal interaction |
 | [prompt-stash](extensions/prompt-stash/README.md) | Stash/restore the prompt editor with `Alt+Shift+S` |
 | [model-query](extensions/model-query/README.md) | `model_query` tool: resolve one usable model by deterministic policy |
 | [review-model-selector](extensions/review-model-selector/README.md) | `select_review_model` tool: deterministic adversarial-reviewer selection |
 | [scoped-tools](extensions/scoped-tools/README.md) | YAML-specified bash commands as validated agent tools with hidden, call-time computed parameters |
 | [subagent](extensions/subagent/README.md) | Lean synchronous one-call delegation to global agents, with sibling-call parallelism |
 | [todo](extensions/todo/README.md) | Minimal session-backed task list: one `todo` tool, a widget, and `/todo clear` / `/todo completed` |
+| [tui-control](extensions/tui-control/README.md) | Test interactive apps in private ZMX terminals, including over RPC, without opening visible panes |
 | [web-access](extensions/web-access/README.md) | `web_search` and `web_fetch` tools backed by configurable model providers |
 
 ### Tool rows
 
-Every tool in this package (`subagent`, `todo`, `model_query`, `select_review_model`, `web_search`, `web_fetch`, `mcp`, the `pane_*` tools, YAML-defined scoped tools, and, through [builtin-rows](extensions/builtin-rows/README.md), pi's built-in tools other than `edit`) shares one compact row renderer (`extensions/shared/tool-row.ts`). Collapsed, each call is one title line: `name <state> <params…> → <result summary>`, truncated with `...` instead of wrapping. The state icon is a spinner while running, `·` while queued, and `✓`/`✗` once settled. Parameters stay in the title on failure. Expanding (Ctrl+O) wraps the full title and shows the result, or the error details. In fullscreen mode (`tuiMode: "fullscreen"`) with [helix-mode](extensions/helix-mode/README.md) in Normal mode, `,`/`.` select the previous/next of these rows (marked `▶`) and scroll it to the top of the transcript, `Enter` expands or collapses just that row, and `Escape` clears the selection. A row toggled this way keeps its state; Ctrl+O changes expansion for rows without an individual override. The keys are inactive in regular mode, which cannot scroll the terminal; switching back to fullscreen restores the selection.
+Every tool in this package (`subagent`, `todo`, `model_query`, `select_review_model`, `web_search`, `web_fetch`, `mcp`, the `pane_*` and `tui_*` tools, YAML-defined scoped tools, and, through [builtin-rows](extensions/builtin-rows/README.md), pi's built-in tools other than `edit`) shares one compact row renderer (`extensions/shared/tool-row.ts`). Collapsed, each call is one title line: `name <state> <params…> → <result summary>`, truncated with `...` instead of wrapping. The state icon is a spinner while running, `·` while queued, and `✓`/`✗` once settled. Parameters stay in the title on failure. Expanding (Ctrl+O) wraps the full title and shows the result, or the error details. In fullscreen mode (`tuiMode: "fullscreen"`) with [helix-mode](extensions/helix-mode/README.md) in Normal mode, `,`/`.` select the previous/next of these rows (marked `▶`) and scroll it to the top of the transcript, `Enter` expands or collapses just that row, and `Escape` clears the selection. A row toggled this way keeps its state; Ctrl+O changes expansion for rows without an individual override. The keys are inactive in regular mode, which cannot scroll the terminal; switching back to fullscreen restores the selection.
 
 ## Skills
 

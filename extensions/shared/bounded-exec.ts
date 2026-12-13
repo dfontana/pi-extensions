@@ -4,7 +4,7 @@ import type { Readable } from "node:stream";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateTail, type ExecOptions, type ExecResult } from "@earendil-works/pi-coding-agent";
 
 export type CapturedResult = Pick<ExecResult, "stdout" | "stderr" | "code" | "killed"> & { stdoutTruncated?: boolean; stderrTruncated?: boolean };
-export type Run = (cmd: string, args: string[], options?: ExecOptions & { tail?: boolean }) => Promise<CapturedResult>;
+export type Run = (cmd: string, args: string[], options?: ExecOptions & { tail?: boolean; env?: NodeJS.ProcessEnv }) => Promise<CapturedResult>;
 
 const CAPTURE_BYTES = 1024 * 1024;
 
@@ -32,10 +32,10 @@ function capture(stream: Readable, tail: boolean) {
   });
 }
 
-export const boundedExec: Run = (cmd, args, { cwd, signal, timeout, tail = false } = {}) =>
+export const boundedExec: Run = (cmd, args, { cwd, env, signal, timeout, tail = false } = {}) =>
   new Promise((resolve) => {
     if (signal?.aborted) return resolve({ stdout: "", stderr: "", code: 0, killed: true });
-    const child = spawn(cmd, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cmd, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
     const stdout = capture(child.stdout, tail);
     const stderr = capture(child.stderr, true);
     let killed = false;

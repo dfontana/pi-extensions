@@ -1,8 +1,6 @@
 /**
- * pane-control — gives the agent tools to open, drive, and read terminal
- * panes so it can test full-screen TUI apps (and do other multiplexing work)
- * without a human at the keyboard: open a pane, type into it, send named
- * keys, and dump the rendered screen to "see" the layout.
+ * pane-control — operate the user's visible terminal panes on request.
+ * Use tui-control for private interactive tests.
  *
  * Backend preference (probed at session start):
  *   1. kitty remote control (`kitten @`) when running under kitty — including
@@ -11,10 +9,6 @@
  *   2. zellij (`zellij action`) when inside a zellij session.
  *   3. Neither responds → the tools are not registered and a warning
  *      notification explains which probes failed.
- *
- * The workflow encoded in the tool descriptions comes from the artifacts
- * repo's tui-iteration skill: build → open pane → send input → dump screen →
- * repeat.
  */
 
 import { Type, StringEnum } from "@earendil-works/pi-ai";
@@ -84,15 +78,16 @@ function registerPaneTools(pi: ExtensionAPI, backend: PaneBackend) {
     name: "pane_open",
     label: "Open Pane",
     description:
-      `Open a new ${backend.name} terminal pane (split) next to the user's current one and return its pane_id. ` +
-      "Use panes to run and observe interactive/TUI programs that cannot be driven through normal shell pipes: " +
-      "open a pane, send input with pane_send, and read the rendered screen with pane_read. " +
+      `Open a visible ${backend.name} split next to the user's current pane and return its pane_id. ` +
+      "Only open a split when the user asks for one. Use tui_open for private TUI tests instead. " +
       "The pane starts in the invoking pane's current working directory and starts a fresh shell " +
       "(or runs `command` via sh -c). If you need a different directory, `cd` after opening. It does NOT " +
       "inherit this session's environment variables — source env files inside the pane if the program needs them. " +
-      "A fresh shell needs a moment to initialize: if pane_read shows your typed text garbled or missing, " +
-      "re-send it once the prompt is visible. Close panes you opened with pane_close when done.",
-    promptSnippet: "Open a terminal split pane to run/test interactive TUI programs",
+      "Wait for the shell prompt before sending input.",
+    promptSnippet: "Open a visible terminal split at the user's request",
+    promptGuidelines: [
+      "Use pane_* only when the user asks to interact with their real terminal. Use tui_* for private TUI testing, never pane_* as a fallback.",
+    ],
     parameters: Type.Object({
       direction: Type.Optional(
         StringEnum(["right", "down"] as const, {
@@ -127,14 +122,12 @@ function registerPaneTools(pi: ExtensionAPI, backend: PaneBackend) {
     name: "pane_send",
     label: "Send to Pane",
     description:
-      "Send input to a pane. `text` is typed literally (raw control/escape bytes in it pass through, " +
+      "Send input to a user-requested visible pane. `text` is typed literally (raw control/escape bytes in it pass through, " +
       "so exotic sequences can be sent as e.g. \\u001b[1;2A); it is NOT submitted unless enter=true. " +
       "`keys` are named keys sent after the text: Enter, Esc, Tab, Space, Backspace, Delete, Insert, " +
       "Up/Down/Left/Right, Home, End, PageUp, PageDown, F1-F12, or single characters, with optional " +
-      "Ctrl+/Alt+/Shift+ modifiers (e.g. \"Ctrl+C\", \"Shift+Up\"). " +
-      "Run a shell command by sending its text with enter=true, then pane_read to see the result. " +
-      "Drive a TUI one keypress at a time via `keys`, re-reading the screen between interactions.",
-    promptSnippet: "Type text or send keypresses into a terminal pane",
+      "Ctrl+/Alt+/Shift+ modifiers (e.g. \"Ctrl+C\", \"Shift+Up\").",
+    promptSnippet: "Send input to a requested visible terminal pane",
     parameters: Type.Object({
       pane_id: Type.String({ description: "Pane id from pane_open or pane_list." }),
       text: Type.Optional(Type.String({ description: "Text to type literally into the pane." })),
@@ -173,13 +166,11 @@ function registerPaneTools(pi: ExtensionAPI, backend: PaneBackend) {
     name: "pane_read",
     label: "Read Pane",
     description:
-      "Read the rendered screen contents of a pane — this is how you \"see\" a TUI without a screenshot: " +
-      "read the box-drawing output as the actual layout. If the program crashed, the panic/exception text " +
-      "appears here as plain terminal output — read it rather than assuming a capture glitch. " +
+      "Read a visible terminal pane the user asked you to inspect. " +
       "Focus/selection highlighting is usually color-only, so it is invisible in a plain dump; " +
       "set ansi=true to see styling escapes, or verify focus functionally instead. " +
       "scrollback=true includes history beyond the visible viewport.",
-    promptSnippet: "Read the rendered screen of a terminal pane",
+    promptSnippet: "Read a requested visible terminal pane",
     parameters: Type.Object({
       pane_id: Type.String({ description: "Pane id from pane_open or pane_list." }),
       scrollback: Type.Optional(
@@ -205,8 +196,8 @@ function registerPaneTools(pi: ExtensionAPI, backend: PaneBackend) {
     name: "pane_close",
     label: "Close Pane",
     description:
-      "Close a pane, killing whatever is running in it. Clean up panes you opened once you are done.",
-    promptSnippet: "Close a terminal pane",
+      "Close a visible pane, killing whatever is running in it. Only close panes you opened or the user asked you to close.",
+    promptSnippet: "Close a visible terminal pane",
     parameters: Type.Object({
       pane_id: Type.String({ description: "Pane id from pane_open or pane_list." }),
     }),
@@ -222,10 +213,8 @@ function registerPaneTools(pi: ExtensionAPI, backend: PaneBackend) {
     name: "pane_list",
     label: "List Panes",
     description:
-      "List the panes in the user's terminal session (ids, titles, running commands). " +
-      "Use it to rediscover a pane_id or inspect the current layout. " +
-      "Only drive panes you opened yourself unless the user asks you to control theirs.",
-    promptSnippet: "List terminal panes in the current session",
+      "List the user's visible terminal panes (ids, titles, running commands) for a requested terminal interaction.",
+    promptSnippet: "List the user's real terminal panes on request",
     parameters: Type.Object({}),
     executionMode: "sequential",
     ...listRow,
