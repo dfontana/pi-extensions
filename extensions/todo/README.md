@@ -8,7 +8,7 @@ None.
 
 ## Provides
 
-- **`todo` tool** — one call creates and updates tasks; the result is always the full current list.
+- **`todo` tool** — one call creates and updates tasks. A write returns only the tasks changed by that call, followed by outstanding counts; deleted tasks are shown with status `deleted`.
   ```ts
   todo({
     create: [{ subject: "Write tests", description: "cover edge cases" }],
@@ -17,7 +17,8 @@ None.
   ```
   - Statuses: `pending` → `in_progress` → `completed`; `deleted` removes a task.
   - Creates apply before updates. A completion-only update (`{ id, status: "completed" }`) to a missing task is silently ignored. Other unknown ids and empty subjects fail the whole call without changes.
-  - A call with no arguments returns the current list.
+  - A call with no arguments lists outstanding tasks (`pending` and `in_progress`) only. Use `todo({ includeCompleted: true })` to read the full current list, including completed tasks.
+  - Writes that make no change report counts without echoing task details.
 - **Pi TUI widget** — above the editor, a header with done / in progress / open counts, then up to 10 tasks: `✔` completed (dim, struck through), a spinner for in progress, `◻` pending. Over 10, the oldest completed tasks are hidden first, then `… and N more`. Descriptions are agent-only.
 - **Auto-clear** — if every task is completed when you send your next prompt, the list is cleared.
 - **Reminder** — while open tasks exist and `todo` has gone unused for 4 turns, one hidden `<system-reminder>` is appended to the next model request (not saved to the session). It fires again only after the tool is used.

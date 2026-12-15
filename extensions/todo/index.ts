@@ -39,6 +39,7 @@ interface TodoParams {
     subject?: string;
     description?: string;
   }[];
+  includeCompleted?: boolean;
 }
 
 const NAME = "todo";
@@ -76,45 +77,86 @@ export function stateFromBranch(entries: readonly SessionEntry[]): TodoState {
   return state;
 }
 
+/** A task changed by a write; deleted tasks are included with status `deleted`. */
+export type ChangedTask = Omit<Task, "status"> & { status: TaskStatus | "deleted" };
+
+interface AppliedOps {
+  state: TodoState;
+  changedTasks: ChangedTask[];
+}
+
 /** Apply a batch atomically: creates first, then updates. Throws without side effects on invalid input. */
-export function applyOps(state: TodoState, params: TodoParams): TodoState {
+function applyOpsWithChanges(state: TodoState, params: TodoParams): AppliedOps {
   const tasks = state.tasks.map((t) => ({ ...t }));
+  const originalTasks = new Map(state.tasks.map((task) => [task.id, task]));
   let nextId = state.nextId;
+  const deletedTasks = new Map<number, ChangedTask>();
   for (const c of params.create ?? []) {
     const subject = c.subject?.trim();
     if (!subject) throw new Error("create: subject must not be empty");
     tasks.push({ id: nextId++, subject, ...(c.description ? { description: c.description } : {}), status: "pending" });
   }
-  const deleted = new Set<number>();
-  let updated = false;
   for (const u of params.update ?? []) {
     const task = tasks.find((t) => t.id === u.id);
-    if (!task || deleted.has(u.id)) {
+    if (!task || deletedTasks.has(u.id)) {
       if (u.status === "completed" && u.subject === undefined && u.description === undefined) continue;
       throw new Error(`update: task #${u.id} not found`);
     }
-    updated = true;
     if (u.subject !== undefined) {
-      if (!u.subject.trim()) throw new Error(`update: subject for #${u.id} must not be empty`);
-      task.subject = u.subject.trim();
+      const subject = u.subject.trim();
+      if (!subject) throw new Error(`update: subject for #${u.id} must not be empty`);
+      task.subject = subject;
     }
     if (u.description !== undefined) {
       if (u.description) task.description = u.description;
       else delete task.description;
     }
-    if (u.status === "deleted") deleted.add(u.id);
+    if (u.status === "deleted") deletedTasks.set(u.id, { ...task, status: "deleted" });
     else if (u.status) task.status = u.status;
   }
-  if (!updated && nextId === state.nextId) return state;
-  return { tasks: tasks.filter((t) => !deleted.has(t.id)), nextId };
+
+  const changedTasks: ChangedTask[] = tasks
+    .filter((task) => {
+      const original = originalTasks.get(task.id);
+      return !deletedTasks.has(task.id) && (!original || original.subject !== task.subject || original.description !== task.description || original.status !== task.status);
+    })
+    .map((task) => ({ ...task }));
+  changedTasks.push(...[...deletedTasks.values()].map((task) => ({ ...task })));
+  changedTasks.sort((a, b) => a.id - b.id);
+  if (changedTasks.length === 0 && nextId === state.nextId) return { state, changedTasks };
+  const next = { tasks: tasks.filter((t) => !deletedTasks.has(t.id)), nextId };
+  return { state: next, changedTasks };
 }
 
-/** Text the agent sees after every call: the whole current list. */
-export function formatList(state: TodoState): string {
-  if (state.tasks.length === 0) return "No tasks.";
-  return state.tasks
-    .map((t) => `#${t.id} [${t.status}] ${t.subject}${t.description ? `\n    ${t.description.replace(/\n/g, "\n    ")}` : ""}`)
-    .join("\n");
+/** Apply a batch atomically: creates first, then updates. */
+export function applyOps(state: TodoState, params: TodoParams): TodoState {
+  return applyOpsWithChanges(state, params).state;
+}
+
+function formatTask(task: ChangedTask | Task): string {
+  return `#${task.id} [${task.status}] ${task.subject}${task.description ? `\n    ${task.description.replace(/\n/g, "\n    ")}` : ""}`;
+}
+
+/** List outstanding tasks by default, or all current tasks when explicitly requested. */
+export function formatList(state: TodoState, includeCompleted = false): string {
+  const { done, active, open } = counts(state.tasks);
+  const outstanding = active + open;
+  const tasks = includeCompleted ? state.tasks : state.tasks.filter((t) => t.status !== "completed");
+  if (tasks.length === 0) return includeCompleted ? "No tasks." : "No outstanding tasks.";
+  const heading = includeCompleted
+    ? `Current tasks (${state.tasks.length} total; ${outstanding} outstanding: ${open} pending, ${active} in progress, ${done} completed):`
+    : `Outstanding tasks (${outstanding}):`;
+  return `${heading}\n${tasks.map(formatTask).join("\n")}`;
+}
+
+function formatChanges(changedTasks: readonly ChangedTask[], state: TodoState): string {
+  const { active, open } = counts(state.tasks);
+  const outstanding = active + open;
+  return [
+    changedTasks.length ? "Changed tasks:" : "No task changes.",
+    ...changedTasks.map(formatTask),
+    `Outstanding: ${outstanding} (${open} pending, ${active} in progress)`,
+  ].join("\n");
 }
 
 function counts(tasks: readonly Task[]) {
@@ -290,13 +332,13 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: NAME,
     label: "Todo",
-    description: `Track a task list for the current session, shown in a widget in Pi's TUI. One call can create tasks and update existing ones; the result is always the full current list.
+    description: `Track a task list for the current session, shown in a widget in Pi's TUI. Writes return only the tasks changed by that call plus outstanding counts. A list call returns outstanding tasks by default; set includeCompleted to true to see the full current list.
 
 Use it for work with 3+ distinct steps, when the user gives several tasks, or when they ask for a todo list. Skip it for single, trivial, or purely conversational requests.
 
 - create: new tasks (status pending). subject is a short imperative title; description holds detail and acceptance criteria.
 - update: change status, subject, or description of a task by id. Status: pending → in_progress → completed; "deleted" removes an obsolete task.
-- Call with no arguments to read the current list.
+- Call with no arguments to read outstanding tasks. Use includeCompleted: true to include completed tasks.
 
 Creates apply before updates. A completion-only update to a missing id is ignored. Other unknown ids and empty subjects fail the whole call without changes.`,
     promptSnippet: "Track multi-step work as a task list shown to the user",
@@ -325,6 +367,9 @@ Creates apply before updates. A completion-only update to a missing id is ignore
           { description: "Changes to existing tasks" },
         ),
       ),
+      includeCompleted: Type.Optional(
+        Type.Boolean({ description: "For a list call, include completed tasks and show the full current list" }),
+      ),
     }),
     executionMode: "sequential",
     ...row,
@@ -332,9 +377,15 @@ Creates apply before updates. A completion-only update to a missing id is ignore
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       turnsSinceUse = 0;
       reminded = false;
-      const next = applyOps(state, params as TodoParams);
-      if (next !== state) commit(next, ctx);
-      return { content: [{ type: "text", text: formatList(state) }], details: { ...state, displayOnly: true } };
+      const todoParams = params as TodoParams;
+      const requestedWrite = (todoParams.create?.length ?? 0) > 0 || (todoParams.update?.length ?? 0) > 0;
+      const applied = applyOpsWithChanges(state, todoParams);
+      const changed = applied.state !== state;
+      if (changed) commit(applied.state, ctx);
+      const text = changed || requestedWrite
+        ? formatChanges(applied.changedTasks, state)
+        : formatList(state, todoParams.includeCompleted === true);
+      return { content: [{ type: "text", text }], details: { ...state, displayOnly: true } };
     },
   });
 

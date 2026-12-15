@@ -91,7 +91,7 @@ describe("todo", () => {
     assert.equal(snapshot.rows.length, MAX_VISIBLE);
     assert.match(snapshot.summary!, /2 more/);
     assert.doesNotMatch(JSON.stringify([snapshot,old]),/PRIVATE/);
-    assert.match((await h.call({})).content[0].text, /#1 \[completed\] Task 0/);
+    assert.match((await h.call({ includeCompleted: true })).content[0].text, /#1 \[completed\] Task 0/);
     const shortcuts = b.snapshot().actions;
     assert.deepEqual(Object.fromEntries(shortcuts.map(a => [a.key,a.actionRef])), {D:'completed', C:'clear'});
     assert.ok(shortcuts.every(a => !("direct" in a)));
@@ -106,11 +106,11 @@ describe("todo", () => {
     await h.fire('session_shutdown'); assert.deepEqual(h.probe(),[]); assert.throws(() => b.snapshot());
   });
 
-  test("creates and updates tasks in one batch and echoes the full list", async () => {
+  test("writes return changed tasks and outstanding counts; list reads show outstanding tasks by default", async () => {
     const h = host();
     const r1 = await h.call({ create: [{ subject: "Write tests", description: "cover edge cases" }, { subject: "Ship" }] });
     assert.deepEqual(statuses(r1.details), ["1:pending", "2:pending"]);
-    assert.match(r1.content[0].text, /#1 \[pending\] Write tests\n {4}cover edge cases/);
+    assert.match(r1.content[0].text, /Changed tasks:\n#1 \[pending\] Write tests\n {4}cover edge cases\n#2 \[pending\] Ship\nOutstanding: 2 \(2 pending, 0 in progress\)/);
 
     const r2 = await h.call({
       create: [{ subject: "Docs" }],
@@ -123,9 +123,40 @@ describe("todo", () => {
     assert.deepEqual(statuses(r2.details), ["1:completed", "2:in_progress"]);
     assert.equal(r2.details.tasks[1].subject, "Ship it");
     assert.equal(r2.details.nextId, 4, "ids are not reused after delete");
+    assert.match(r2.content[0].text, /Changed tasks:\n#1 \[completed\] Write tests\n {4}cover edge cases\n#2 \[in_progress\] Ship it\n {4}tag release\n#3 \[deleted\] Docs\nOutstanding: 1 \(0 pending, 1 in progress\)/);
 
     const r3 = await h.call({});
-    assert.match(r3.content[0].text, /#2 \[in_progress\] Ship it\n {4}tag release/);
+    assert.match(r3.content[0].text, /^Outstanding tasks \(1\):\n#2 \[in_progress\] Ship it\n {4}tag release$/);
+    assert.doesNotMatch(r3.content[0].text, /#1|#3|completed/);
+
+    const full = await h.call({ includeCompleted: true });
+    assert.match(full.content[0].text, /Current tasks \(2 total; 1 outstanding: 0 pending, 1 in progress, 1 completed\):\n#1 \[completed\] Write tests/);
+    assert.match(full.content[0].text, /#2 \[in_progress\] Ship it/);
+    assert.doesNotMatch(full.content[0].text, /#3 \[deleted\]/);
+  });
+
+  test("completed tasks are omitted from the default list but available with includeCompleted", async () => {
+    const h = host();
+    await h.call({ create: [{ subject: "Done" }] });
+    await h.call({ update: [{ id: 1, status: "completed" }] });
+    assert.equal((await h.call({})).content[0].text, "No outstanding tasks.");
+    assert.match((await h.call({ includeCompleted: true })).content[0].text, /#1 \[completed\] Done/);
+  });
+
+  test("no-op writes return counts without echoing tasks or appending a snapshot", async () => {
+    const h = host();
+    await h.call({ create: [{ subject: "Still pending" }] });
+    const leaf = h.session.getLeafId();
+
+    for (const update of [
+      [{ id: 99, status: "completed" }],
+      [{ id: 1, status: "pending" }],
+    ]) {
+      const result = await h.call({ update });
+      assert.equal(result.content[0].text, "No task changes.\nOutstanding: 1 (1 pending, 0 in progress)");
+      assert.doesNotMatch(result.content[0].text, /Still pending|#1/);
+      assert.equal(h.session.getLeafId(), leaf);
+    }
   });
 
   for (const removal of ["auto-clear", "clear", "completed"] as const) {
@@ -137,11 +168,11 @@ describe("todo", () => {
       else await h.command(removal);
 
       await h.fire("session_start", { reason: "resume" });
-      assert.equal((await h.call({})).content[0].text, "No tasks.");
+      assert.equal((await h.call({ includeCompleted: true })).content[0].text, "No tasks.");
       await h.call({ create: [{ subject: "Replacement" }] });
       const leaf = h.session.getLeafId();
       const after = await h.call({ update: [{ id: 1, status: "completed" }, { id: 1, status: "completed" }] });
-      assert.equal(after.content[0].text, "#2 [pending] Replacement");
+      assert.equal(after.content[0].text, "No task changes.\nOutstanding: 1 (1 pending, 0 in progress)");
       await h.call({});
       assert.equal(h.session.getLeafId(), leaf, "ignored completions and reads do not persist a snapshot");
     });
@@ -160,7 +191,7 @@ describe("todo", () => {
         { id: 99, status: "completed" },
       ],
     });
-    assert.equal(result.content[0].text, "#2 [in_progress] Ship B");
+    assert.match(result.content[0].text, /Changed tasks:\n#1 \[deleted\] A\n#2 \[in_progress\] Ship B\nOutstanding: 1 \(0 pending, 1 in progress\)/);
   });
 
   for (const [name, params] of [
@@ -211,8 +242,8 @@ describe("todo", () => {
     appendResult(h.session, { tasks: [{ id: 1, subject: "A", status: "completed" }], nextId: 2 });
     h.session.appendCustomEntry("todo", { tasks: [], nextId: 1 });
     await h.fire("session_start", { reason: "resume" });
-    assert.equal((await h.call({})).content[0].text, "No tasks.");
-    assert.equal((await h.call({ create: [{ subject: "B" }] })).content[0].text, "#2 [pending] B");
+    assert.equal((await h.call({ includeCompleted: true })).content[0].text, "No tasks.");
+    assert.match((await h.call({ create: [{ subject: "B" }] })).content[0].text, /Changed tasks:\n#2 \[pending\] B\nOutstanding: 1 \(1 pending, 0 in progress\)/);
   });
 
   test("/todo clear and /todo completed persist entries and report counts", async () => {
@@ -226,7 +257,7 @@ describe("todo", () => {
     assert.deepEqual(statuses((await h.call({})).details), ["3:pending"]);
     await h.command("clear");
     await h.fire("session_start", { reason: "resume" });
-    assert.equal((await h.call({})).content[0].text, "No tasks.");
+    assert.equal((await h.call({ includeCompleted: true })).content[0].text, "No tasks.");
     assert.deepEqual(h.notes.slice(0, 2), ["Removed 2 completed tasks", "Removed 1 task"]);
     assert.equal(h.widget(), undefined);
 
