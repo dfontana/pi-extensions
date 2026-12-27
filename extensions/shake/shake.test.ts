@@ -1,7 +1,12 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { defaults, workerDefaults, marker, planShake, recall, snapshot } from "./policy.ts";
-import { branch, replay } from "./replay.ts";
+import { branch, replay, replayAll } from "./replay.ts";
 
 import * as pi from "@earendil-works/pi-coding-agent";
 import shake from "./index.ts";
@@ -220,5 +225,75 @@ describe("shake", () => {
     };
     const after = replay([...original, checkpoint, { ...fork, parentId: "compact" }], 60_000);
     assert.equal(after[0].fresh - reports[0].fresh, 3);
+  });
+  test("no-file CLI replays fresh conversations separately, including removed workers, and reports gaps", async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "shake-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const sessions = join(root, "data/demi/pi-sessions");
+    const state = join(root, "state/demi");
+    mkdirSync(state, { recursive: true });
+    const db = new DatabaseSync(join(state, "demi.db"));
+    db.exec("CREATE TABLE agents (id TEXT, role TEXT)");
+    const add = db.prepare("INSERT INTO agents VALUES (?, ?)");
+    add.run("a", JSON.stringify("director"));
+    add.run("b", JSON.stringify("worker"));
+    db.close();
+
+    const entries = fixture().sm.getBranch();
+    const transcript = entries.map((e) => JSON.stringify(e)).join("\n");
+    const removed = entries.map((e, i) => (i === 0 ? { ...e, parentId: "sys" } : e));
+    const system = {
+      type: "message",
+      id: "sys",
+      parentId: null,
+      message: { role: "system", content: "", sections: { demi_worker: "role" } },
+    };
+    const worker = [system, ...removed].map((e) => JSON.stringify(e)).join("\n");
+    function put(agent: string, file: string, data: string) {
+      mkdirSync(join(sessions, agent), { recursive: true });
+      writeFileSync(join(sessions, agent, file), data);
+    }
+    put("a", "a.jsonl", transcript);
+    put("a", "a.fresh-1.jsonl", transcript);
+    put("a", "bad.jsonl", transcript + '\n{"type":');
+    put("a", "wrong.jsonl", worker);
+    put("b", "b.jsonl", transcript);
+    put("gone", "gone.jsonl", worker);
+    put("unknown", "unknown.jsonl", transcript);
+    put("a", "empty.jsonl", '{"type":"session"}');
+    put("a", "other.txt", transcript);
+    const output = execFileSync(
+      process.execPath,
+      ["--import", "tsx", "extensions/shake/replay.ts", "--budget", "60000", "--json"],
+      {
+        encoding: "utf8",
+        env: { ...process.env, XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state") },
+      },
+    );
+    const result = JSON.parse(output);
+    assert.equal(result.discovered, 8);
+    assert.equal(result.director.sessions, 2);
+    assert.equal(result.worker.sessions, 2);
+    assert.equal(result.director.policy.horizon, defaults.horizon);
+    assert.equal(result.worker.policy.horizon, workerDefaults.horizon);
+    assert.deepEqual(result.skipped.map((s: { reason: string }) => s.reason).sort(), [
+      "conflict",
+      "empty",
+      "invalid or unreadable",
+      "unknown role",
+    ]);
+    const single = replay(entries, 60000);
+    for (const [i, report] of single.entries()) {
+      const combined = result.director.reports[i];
+      assert.equal(combined.requests, 2 * report.requests);
+      assert.equal(combined.weighted, 2 * report.weighted);
+      assert.equal(combined.peak, report.peak);
+      assert.equal(combined.overBudget, report.firstOver ? 2 : 0);
+      assert.equal(combined.shakes, 2 * report.shakes);
+    }
+    const withoutDb = await replayAll(sessions, join(root, "absent.db"), 60000);
+    assert.equal(withoutDb.registry, "missing");
+    assert.equal(withoutDb.worker.sessions, 2);
+    assert.equal(withoutDb.director.sessions, 0);
   });
 });
