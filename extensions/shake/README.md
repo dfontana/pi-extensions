@@ -37,21 +37,48 @@ which can restrict automatic writer recovery after a crash.
 ## Replay a session locally
 
 Run `npm ci` once from the pi-extensions root. No Pi credentials needed.
+Omit filenames to evaluate all local Demi sessions in one pass.
 
 ```sh
-find "${XDG_DATA_HOME:-$HOME/.local/share}/demi/pi-sessions" -name '*.jsonl'
-node --import tsx extensions/shake/replay.ts --budget 183616 /path/to/director.jsonl
-node --import tsx extensions/shake/replay.ts --worker --budget 183616 /path/to/worker.jsonl
-node --import tsx extensions/shake/replay.ts --budget 183616 --weight 0.25 --horizon 8 --pressure-horizon 24 --json /path/to/director.jsonl
+node --import tsx extensions/shake/replay.ts --budget 183616
+node --import tsx extensions/shake/replay.ts --budget 183616 --weight 0.25 --json
 ```
 
 Set `--budget` to the model window minus Pi's effective reserve. The example
-uses 200,000 minus 16,384. Pass multiple filenames to compare independent
-sessions. Use `--leaf ID` for a particular branch. By default the last
-entry is the leaf. Use a complete Pi session tree, preferably from before
-enabling shake. The script reads the files and imports Pi's SDK for token
-estimation and projection. It starts no agent and writes no session data.
-JSON mode prints one object per file with the path, policy and totals.
+uses 200,000 minus 16,384. One run applies one budget across all sessions.
+For mixed models, rerun at each relevant budget to compare scenarios.
+
+Discovery scans regular JSONL files under
+`${XDG_DATA_HOME:-$HOME/.local/share}/demi/pi-sessions`, including older
+conversations from before `/new`. Each file contributes its last leaf's
+parent chain once, with a fresh simulated cache. It looks up the parent
+directory's agent ID in `${XDG_STATE_HOME:-$HOME/.local/state}/demi/demi.db`
+using read-only SQLite. Recorded Pi system sections `demi_director` and
+`demi_worker` also identify removed agents or sessions without a registry.
+Use `--sessions-dir DIR` and `--registry DB` for other locations.
+
+Director and worker totals use their respective horizons. Leads count as
+workers. Explicit horizon overrides apply to both groups. Start with
+**savingsPct**, the percent reduction in total weighted input versus
+**none**. Positive values favor shaking. **cheaper** and **costlier** count
+sessions on either side of that comparison. **overBudget** counts sessions
+that reached the budget and **shakenSessions** counts those with any shake.
+**peak** is the maximum across sessions. Other token and request counts sum.
+
+`--json` emits a single object with both groups, registry status, skipped
+files and unreadable directories. Unknown or conflicting roles, malformed
+files and sessions without requests are excluded. Check coverage before
+drawing conclusions. Retry after active writers settle if necessary. A run
+with no usable sessions exits nonzero. Output can include local paths.
+
+For per-file results pass one or more paths. Select the worker preset with
+`--worker` and a specific branch with `--leaf ID`. In this mode JSON output
+has one object per file.
+
+```sh
+node --import tsx extensions/shake/replay.ts --budget 183616 /path/to/director.jsonl
+node --import tsx extensions/shake/replay.ts --worker --budget 183616 /path/to/worker.jsonl
+```
 
 Compare **adaptive** (live policy) against **none** (recorded history),
 **fixed** (reclaim at 8k), **percentage** (reclaim from 75% utilization)
