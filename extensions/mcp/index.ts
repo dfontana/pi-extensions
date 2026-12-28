@@ -41,6 +41,7 @@ import {
   serializeEnabledSnapshot,
 } from "./handoff.ts";
 import { Manager, type McpEnabledSnapshot, type ServerState } from "./manager.ts";
+import { consumeProjectLaunch, PROJECT_ENABLED_ENTRY, PROJECT_ERROR, type ProjectLaunch } from "./project-launch.ts";
 import { digest, offerPanel, plain, type Row as PanelRow, type Terminal } from "../shared/management-panel.ts";
 import { registerSubagentEnvironmentProvider } from "../subagent/environment.ts";
 import {
@@ -60,7 +61,7 @@ interface Runtime {
   authorize: typeof authInteractive;
   ui?: ExtensionUIContext;
   /** Record the enabled set as a session entry when it changed since the last record. */
-  persist(): void;
+  persist(initial?: boolean): void;
 }
 
 /** Custom session entry type holding an McpEnabledSnapshot. */
@@ -68,11 +69,13 @@ export const MCP_ENABLED_ENTRY = "mcp-enabled";
 
 const enabledKey = (names: Iterable<string>) => [...names].sort().join("\0");
 
-/** Newest valid enabled-set entry on the active branch. */
-function snapshotFromBranch(entries: readonly any[]): McpEnabledSnapshot | undefined {
+/** Newest valid enabled-set entry. Never skip a stale scoped record to restore an older choice. */
+function snapshotFromBranch(entries: readonly any[], valid?: (data: unknown) => boolean): McpEnabledSnapshot | undefined | null {
+  const type = valid ? PROJECT_ENABLED_ENTRY : MCP_ENABLED_ENTRY;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i];
-    if (entry?.type !== "custom" || entry.customType !== MCP_ENABLED_ENTRY) continue;
+    if (entry?.type !== "custom" || entry.customType !== type) continue;
+    if (valid && !valid(entry.data)) return null;
     const snapshot = parseEnabledSnapshot(entry.data);
     if (snapshot) return snapshot;
   }
@@ -709,26 +712,31 @@ export default function (pi: ExtensionAPI, authorize = authInteractive) {
 
   /** Enabled set most recently recorded on (or restored from) the active branch. */
   let recordedKey = "";
+  let project: ProjectLaunch | undefined;
+  const configuredServers = (ctx: ExtensionContext) => project ? project.load() : loadServers(ctx.cwd);
   const runtime: Runtime = {
     manager: new Manager(), authorize,
-    persist() {
+    persist(initial = false) {
       const key = enabledKey(runtime.manager.enabled);
-      if (key === recordedKey) return;
-      pi.appendEntry<McpEnabledSnapshot>(MCP_ENABLED_ENTRY, runtime.manager.snapshot());
+      if (!initial && key === recordedKey) return;
+      const snapshot = runtime.manager.snapshot();
+      if (project) pi.appendEntry(PROJECT_ENABLED_ENTRY, project.record(snapshot, runtime.manager.servers, initial));
+      else pi.appendEntry<McpEnabledSnapshot>(MCP_ENABLED_ENTRY, snapshot);
       recordedKey = key;
     },
   };
 
   /**
    * Adopt the branch's recorded enabled set (all off when none) without
-   * touching connections; servers reconnect lazily. Names are matched without
-   * identity checks because the user chose them for this very session.
+   * touching connections; servers reconnect lazily. Ordinary Pi sessions
+   * retain name-only matching; scoped projects must match exact definitions.
    */
-  function restoreFromBranch(ctx: ExtensionContext, apply: boolean): void {
-    const snapshot = snapshotFromBranch(ctx.sessionManager.getBranch());
+  function restoreFromBranch(ctx: ExtensionContext, apply: boolean): boolean {
+    const snapshot = snapshotFromBranch(ctx.sessionManager.getBranch(), project && apply
+      ? data => project!.matches(data, runtime.manager.servers) : undefined);
     recordedKey = enabledKey(snapshot?.servers.map((s) => s.name) ?? []);
-    if (!apply) return;
-    const missing = runtime.manager.restoreEnabled(snapshot ?? { version: 1, servers: [] }, { matchIdentity: false });
+    if (!apply) return true;
+    const missing = runtime.manager.restoreEnabled(snapshot ?? { version: 1, servers: [] }, { matchIdentity: !!project });
     if (missing.length) {
       ctx.ui.notify(
         `mcp: previously enabled server${missing.length === 1 ? " is" : "s are"} no longer configured: ${missing.join(", ")}`,
@@ -736,6 +744,7 @@ export default function (pi: ExtensionAPI, authorize = authInteractive) {
       );
     }
     updateFooter(runtime);
+    return snapshot !== null;
   }
 
   registerMcpTool(pi, runtime);
@@ -754,6 +763,8 @@ export default function (pi: ExtensionAPI, authorize = authInteractive) {
     description: "Open the searchable MCP server panel (enable/disable · restart · authenticate)",
     handler: async (_argStr, ctx) => {
       runtime.ui = ctx.ui;
+      const blocked = project?.changeBlockReason();
+      if (blocked) return ctx.ui.notify(blocked, "warning");
       await openPanel(runtime, ctx);
     },
   });
@@ -761,7 +772,8 @@ export default function (pi: ExtensionAPI, authorize = authInteractive) {
   let generation = 0, scope = new AbortController();
   function advanceScope() { generation++; scope.abort(); scope = new AbortController(); }
   const panel = offerPanel(pi, "mcp", import.meta.url, ctx => {
-    const manager = runtime.manager, configured = loadServers(ctx.cwd);
+    const manager = runtime.manager, configured = configuredServers(ctx);
+    const blocked = project?.changeBlockReason();
     // Do not call state/toolCount: even their cache fallback memoizes metadata.
     const rows = manager.list().map((name): PanelRow => {
       const enabled = manager.enabled.has(name), target = configured.servers.get(name), def = manager.servers.get(name)!;
@@ -769,18 +781,21 @@ export default function (pi: ExtensionAPI, authorize = authInteractive) {
       const epoch = generation, scopeSignal = scope.signal, originalLeaf = ctx.sessionManager.getLeafId(), kind = transportKind(def);
       let leaf = originalLeaf, membership = enabled;
       const current = () => {
-        const now = loadServers(ctx.cwd), selected = now.servers.get(name);
+        const now = configuredServers(ctx), selected = now.servers.get(name);
         return generation === epoch && leaf === ctx.sessionManager.getLeafId() && manager.enabled.has(name) === membership &&
           manager.servers.get(name) === def && !now.errors.length && !!selected && digest(selected) === digest(def);
       };
       const recordEnabled = () => { membership = true; leaf = ctx.sessionManager.getLeafId(); };
       const id = digest(name).slice(0,32), label = plain(name), state = enabled ? "Enabled" : "Off";
       const row: PanelRow = {id, label, state, actions:[{direct:true, actionRef:(enabled ? "off." : "on.") + id, label:enabled ? "Disable" : "Enable",
-        disabledReason:valid ? undefined : "Configuration changed; reload in Pi",
+        disabledReason:blocked ?? (valid ? undefined : "Configuration changed; reload in Pi"),
         review:{change:plain(`${enabled ? "Disable" : "Enable"} access to one MCP server: ${name}`),
           location:enabled ? "Current session branch; does not disconnect" : "Current session branch; connects only on demand"},
         run() { setMembership(runtime,name,!enabled); runtime.persist(); return "succeeded"; }
       }]};
+      // One disabled action explains the lock without multiplying error text
+      // across every restart/auth choice in a maximum-size scoped panel.
+      if (project && (blocked || !valid)) return row;
       const disabledReason = valid ? undefined : 'Configuration changed; reload in Pi';
       if (kind !== 'invalid') row.actions!.push({actionRef:'restart.' + id, key:'R', label:'Restart', disabledReason,
         review:{change:kind === 'stdio' ? 'Enable one server, retry its configured process and refresh tool metadata; the process may use the network.' :
@@ -806,23 +821,35 @@ export default function (pi: ExtensionAPI, authorize = authInteractive) {
       return row;
     });
     return {title:"MCP servers", summary:`${manager.enabled.size}/${rows.length} enabled · Use interactive Pi for detailed connection status.`,
-      rows, revision:digest([generation,[...manager.servers],[...configured.servers],configured.errors.length])};
+      rows, revision:digest([generation,[...manager.servers],[...configured.servers],configured.errors.length,blocked])};
   });
   pi.on("session_start", async (_event, ctx) => {
     advanceScope();
     runtime.ui = ctx.ui;
-    const { servers, errors } = loadServers(ctx.cwd);
+    async function unavailable(reason = PROJECT_ERROR) {
+      panel.dispose();
+      await runtime.manager.initialize(new Map());
+      updateFooter(runtime);
+      ctx.ui.notify(`mcp: ${reason}`, "error");
+    }
+    project = undefined;
+    try {
+      project = consumeProjectLaunch(pi, ctx, import.meta.url);
+    } catch {
+      consumeEnabledSnapshot();
+      return unavailable();
+    }
+    const { servers, errors } = configuredServers(ctx);
+    if (project && errors.length) return unavailable(errors[0]);
     for (const error of errors) ctx.ui.notify(`mcp: ${error}`, "warning");
 
     const mcpFlag = pi.getFlag("mcp");
-    const explicitNames = typeof mcpFlag === "string"
+    const explicitNames = project?.initialNames ?? (typeof mcpFlag === "string"
       ? [...new Set(mcpFlag.split(",").map((name) => name.trim()).filter(Boolean))]
-      : undefined;
+      : undefined);
 
-    // Consume before initializing. The handoff helper always deletes the
-    // environment value, including malformed input, to prevent propagation.
-    // An explicit --mcp value overrides both the handoff and session state;
-    // without it, a launch handoff takes precedence over session state.
+    // Ordinary --mcp overrides the child snapshot and saved state. Neither
+    // may supply a competing launch selection for a scoped project.
     const inheritedSnapshot = consumeEnabledSnapshot();
     await runtime.manager.initialize(servers, explicitNames === undefined ? inheritedSnapshot : undefined);
     if (explicitNames !== undefined) {
@@ -843,16 +870,20 @@ export default function (pi: ExtensionAPI, authorize = authInteractive) {
         { matchIdentity: true },
       );
     }
-    restoreFromBranch(ctx, explicitNames === undefined && !inheritedSnapshot);
+    if (!restoreFromBranch(ctx, explicitNames === undefined && !inheritedSnapshot)) return unavailable();
+    if (project?.initialNames) {
+      try { runtime.persist(true); } catch { return unavailable(); }
+    }
     registerMcpTool(pi, runtime, runtime.manager.list());
     updateFooter(runtime);
     panel.ready(ctx);
+    project?.confirm();
   });
 
   pi.on("session_tree", async (_event, ctx) => {
     advanceScope();
     runtime.ui = ctx.ui;
-    restoreFromBranch(ctx, true);
+    if (!restoreFromBranch(ctx, true)) ctx.ui.notify(`mcp: ${PROJECT_ERROR}`, "error");
   });
 
   pi.on("session_shutdown", async () => {

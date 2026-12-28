@@ -12,7 +12,10 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
+  realpathSync, renameSync, writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -138,6 +141,89 @@ export function loadServers(cwd: string): LoadServersResult {
     }
   }
   return { servers: merged, errors };
+}
+
+// Match the native panel's row limit. With these bounded labels even 100
+// all-enabled OAuth rows fit its 63 KiB wire budget (including JSON escapes).
+export const PROJECT_SERVER_LIMIT = 100;
+export function validProjectName(name: unknown): name is string {
+  return typeof name === "string" && /^[ -~]{1,96}$/.test(name) && name.trim() === name;
+}
+
+export interface ProjectSources {
+  globalSha256: string | null;
+  repository: string | null;
+  repositorySha256: string | null;
+  servers: Array<{ name: string; source: "global" | "repository" }>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+// Read, verify and parse the same bounded bytes. null pins absence; undefined
+// means a recorded selection is being rechecked by material identity instead.
+function projectEntries(path: string, sha256: string | null | undefined): Record<string, unknown> {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (sha256 == null && (error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (sha256 === null || !stat.isFile() || stat.size > 1024 * 1024) throw Error();
+    const bytes = Buffer.alloc(stat.size + 1);
+    if (readSync(fd, bytes) !== stat.size) throw Error();
+    const content = bytes.subarray(0, stat.size);
+    if (sha256 && createHash("sha256").update(content).digest("hex") !== sha256) throw Error();
+    const root: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content));
+    if (!isRecord(root)) throw Error();
+    if (root.mcpServers === undefined) return {};
+    if (!isRecord(root.mcpServers)) throw Error();
+    return root.mcpServers;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Private planning sessions never search cwd or import an entire repository. */
+export function loadProjectServers(sources: ProjectSources, pinFiles: boolean): LoadServersResult {
+  try {
+    const globals = projectEntries(join(getAgentDir(), GLOBAL_CONFIG_FILE), pinFiles ? sources.globalSha256 : undefined);
+    const { repository, repositorySha256 } = sources;
+    if (repository && realpathSync(repository) !== repository) throw Error();
+    const project = repository ? projectEntries(join(repository, ".mcp.json"), pinFiles ? repositorySha256 : undefined) : {};
+    const servers = new Map<string, ServerDef>();
+    // Even a malformed or unselected project entry shadows a same-name global.
+    // Unrelated invalid definitions must not prevent a different valid choice.
+    for (const [name, raw] of Object.entries(globals)) {
+      if (Object.hasOwn(project, name) || !validProjectName(name) || !isRecord(raw)) continue;
+      try {
+        const def = normalize(name, raw);
+        if (transportKind(def) !== "invalid") servers.set(name, def);
+      } catch { /* invalid; rejected below if selected */ }
+    }
+    for (const { name, source } of sources.servers) {
+      if (source === "repository") {
+        const raw = project[name];
+        if (!Object.hasOwn(project, name) || !isRecord(raw)) throw Error();
+        servers.set(name, normalize(name, raw));
+      }
+      const def = servers.get(name);
+      if (!def || transportKind(def) === "invalid") throw Error();
+    }
+    if (servers.size > PROJECT_SERVER_LIMIT) {
+      return { servers: new Map(), errors: [
+        `Project MCP exceeds the native panel limit of ${PROJECT_SERVER_LIMIT} servers. Reduce the configured servers and reopen from Demi.`,
+      ] };
+    }
+    return { servers, errors: [] };
+  } catch {
+    // Neither JSON errors nor transport details belong on the launch wire.
+    return { servers: new Map(), errors: ["Project MCP sources changed or invalid. Restore the original files and reopen from Demi."] };
+  }
 }
 
 export function transportKind(def: ServerDef): "stdio" | "http" | "invalid" {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -411,6 +412,240 @@ describe("mcp index", () => {
       assert.match(snippet, /Configured MCP servers:/);
       assert.ok(snippet.includes(server));
       assert.doesNotMatch(snippet, /connect|auth-start|auth-complete/);
+    });
+  });
+
+  describe("Demi project launches", () => {
+    const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+    const globalFile = join(testAgentDir, "mcp.json");
+    const globalConfig = JSON.stringify({ mcpServers: {
+      alpha: { url: "https://private.invalid", bearerToken: "SECRET" },
+      later: { command: "later-command" }, hidden: { command: "shadowed" },
+      bad: { command: "shadowed-too" }, "repo, test": { command: "wrong-global" },
+    } });
+    const repoConfig = JSON.stringify({ mcpServers: {
+      "repo, test": { command: "repo-command" }, hidden: { command: "unapproved" }, bad: null,
+    } });
+    const previous = new Map(["DEMI_PROJECT_MCP", "DEMI_AGENT_ID", "DEMI_PANEL_LAUNCH", MCP_ENABLED_SNAPSHOT_ENV]
+      .map(key => [key, process.env[key]]));
+    afterEach(() => {
+      rmSync(globalFile, { force: true });
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    });
+
+    function fixture({ persisted = true } = {}) {
+      const cwd = mkdtempSync(join(tmpdir(), "private-"));
+      const repository = realpathSync(mkdtempSync(join(tmpdir(), "checkout-")));
+      sessionDirs.push(cwd, repository);
+      const repoFile = join(repository, ".mcp.json");
+      writeFileSync(globalFile, globalConfig);
+      writeFileSync(repoFile, repoConfig);
+      writeServerConfig(cwd, ["ambient"]);
+      const sessionFile = join(cwd, "session.jsonl");
+      if (persisted) writeFileSync(sessionFile, "synthetic conversation");
+      const request = {
+        version: 1, agentId: "lead", sessionFile, seed: "project-seed", globalSha256: sha(globalConfig),
+        repository, repositorySha256: sha(repoConfig),
+        servers: [{ name: "alpha", source: "global" }, { name: "repo, test", source: "repository" }],
+      };
+      const entries: SessionEntry[] = [];
+      let branch = entries;
+      async function start({ wire = JSON.stringify(request, null, 2), mode = "rpc", writer = "42", flags = {} } = {}) {
+        process.env.DEMI_AGENT_ID = "lead";
+        process.env.DEMI_PANEL_LAUNCH = writer;
+        if (wire) process.env.DEMI_PROJECT_MCP = wire;
+        const binding = bind(entries, flags);
+        const statuses: Record<string, string> = {}, errors: string[] = [];
+        const ctx = {
+          cwd, mode, sessionManager: {
+            getSessionFile: () => sessionFile, getSessionId: () => "session", getLeafId: () => String(branch.length),
+            getBranch: () => branch, getEntries: () => entries,
+          },
+          ui: { ...ui, setStatus(key: string, status: string) { statuses[key] = status; }, notify(s: string) { errors.push(s); } },
+        };
+        await binding.events.get("session_start")!({ reason: wire ? "startup" : "reload" }, ctx);
+        assert.equal(process.env.DEMI_PROJECT_MCP, undefined);
+        assert.equal(process.env[MCP_ENABLED_SNAPSHOT_ENV], undefined);
+        const marker = statuses["demi.projectMcp.v1"];
+        if (marker) assert.deepEqual(JSON.parse(marker), { launch: Number(writer), digest: sha(wire) });
+        assert.doesNotMatch(JSON.stringify([entries, statuses, errors]), /SECRET|private\.invalid|repo-command|project-seed|\.jsonl/);
+        return {
+          binding, marker, errors, statuses, ctx,
+          async tree(next: SessionEntry[]) { branch = next; await binding.events.get("session_tree")!({}, ctx); },
+          rows: () => binding.probe()[0].snapshot().rows.map(row => [row.label, row.actions[0].label]),
+          async toggle(label: string) {
+            const [panel] = binding.probe();
+            const row = panel.snapshot().rows.find(r => r.label === label)!;
+            assert.equal(await apply(panel, prepare(panel, row.actions[0].actionRef)), "succeeded");
+          },
+        };
+      }
+      return { start, request, entries, repoFile };
+    }
+
+    it("seeds the exact scope once, then follows native edits, the active branch, reload, resume and attach", async () => {
+      const { start, entries, repoFile } = fixture();
+      const first = await start();
+      assert.ok(first.marker);
+      assert.deepEqual(first.errors, []);
+      assert.match(first.statuses.mcp, /2\/3/);
+      assert.deepEqual(first.rows(), [["alpha", "Disable"], ["later", "Enable"], ["repo, test", "Disable"]]);
+      assert.equal(entries.length, 1);
+      const child = collectSubagentEnvironment();
+      assert.deepEqual(Object.keys(child), [MCP_ENABLED_SNAPSHOT_ENV]);
+      assert.doesNotMatch(child[MCP_ENABLED_SNAPSHOT_ENV], /project|SECRET|command/);
+      assert.deepEqual(JSON.parse(child[MCP_ENABLED_SNAPSHOT_ENV]).servers.map((s: { name: string }) => s.name), ["alpha", "repo, test"]);
+      await first.toggle("alpha");
+      await first.toggle("repo, test");
+      const reload = await start({ wire: "" });
+      assert.equal(reload.marker, undefined);
+      assert.match(reload.statuses.mcp, /0\/3/);
+      await reload.tree(entries.slice(0, 1));
+      assert.match(reload.statuses.mcp, /2\/3/);
+      await reload.tree(entries);
+      assert.match(reload.statuses.mcp, /0\/3/);
+      await reload.toggle("later");
+      writeFileSync(globalFile, `${globalConfig}\n`);
+      writeFileSync(repoFile, repoConfig.replace("unapproved", "changed-elsewhere"));
+      const resume = await start({ writer: "43" });
+      assert.ok(resume.marker);
+      assert.deepEqual(resume.rows(), [["alpha", "Enable"], ["later", "Disable"], ["repo, test", "Enable"]]);
+      const attach = await start({ mode: "tui", writer: "" });
+      assert.equal(attach.marker, undefined);
+      assert.match(attach.statuses.mcp, /1\/3/);
+      assert.equal(entries.length, 4, "no duplicate seed or restoration writes");
+      process.env[MCP_ENABLED_SNAPSHOT_ENV] = child[MCP_ENABLED_SNAPSHOT_ENV];
+      const worker = await session(repoConfig, panelHarness().ui);
+      await assertEnabledCount(worker.binding, worker.cwd, 2, "worker still matches independently loaded identities");
+      assert.ok(entries.every(e => e.customType !== MCP_ENABLED_ENTRY), "a legacy extension must not restore scoped names");
+      const copied = await session([], panelHarness().ui, entries);
+      const status = await copied.execute({ action: "status" });
+      assert.match(status.content[0].text, /No MCP servers configured/, "a direct open cannot inherit a shadowed global");
+    });
+
+    it("keeps explicit none distinct from a missing handoff and permits later global changes", async () => {
+      const { start, entries, request } = fixture();
+      const wire = JSON.stringify({ ...request, repository: null, repositorySha256: null, servers: [] });
+      const empty = await start({ wire });
+      assert.ok(empty.marker);
+      assert.match(empty.statuses.mcp, /0\/5/);
+      assert.equal(entries.length, 1);
+      await empty.toggle("alpha");
+      const restored = await start({ wire });
+      assert.ok(restored.marker);
+      assert.match(restored.statuses.mcp, /1\/5/);
+      assert.equal(entries.length, 2);
+    });
+
+    for (const change of ["approved command", "approved token", "enabled global", "missing repo", "collision", "seed"] as const) {
+      it(`refuses to overwrite saved choices on drift: ${change}`, async () => {
+        const { start, entries, request, repoFile } = fixture();
+        const first = await start();
+        await first.toggle("alpha");
+        await first.toggle("repo, test");
+        await first.toggle("later");
+        switch (change) {
+          case "approved command": writeFileSync(repoFile, repoConfig.replace("repo-command", "different")); break;
+          case "approved token": writeFileSync(globalFile, globalConfig.replace("SECRET", "rotated")); break;
+          case "enabled global": writeFileSync(globalFile, globalConfig.replace("later-command", "different")); break;
+          case "missing repo": rmSync(repoFile); break;
+          case "collision": writeFileSync(repoFile, repoConfig.replace('"bad":null', '"later":{"command":"later-command"}')); break;
+          case "seed": request.seed = "replacement"; break;
+        }
+        const refused = await start();
+        assert.equal(refused.marker, undefined);
+        assert.match(refused.errors[0], /reopen from Demi/i);
+        assert.deepEqual(refused.binding.probe(), []);
+        assert.equal(entries.length, 4);
+      });
+    }
+
+    it("keeps a malformed launch closed across reload without affecting unrelated Pi sessions", async () => {
+      const { start, entries } = fixture();
+      for (const wire of ["{", ""]) {
+        const denied = await start({ wire });
+        assert.equal(denied.marker, undefined);
+        assert.match(denied.errors[0], /reopen from Demi/);
+        assert.deepEqual(denied.binding.probe(), []);
+      }
+      assert.deepEqual(entries, []);
+      const ordinary = await session(["ambient"]);
+      assert.match((await ordinary.execute({ action: "status" })).content[0].text, /ambient/);
+    });
+
+    it("won't acknowledge or seed more visible rows than the native panel can manage", async () => {
+      const { start, request, entries } = fixture();
+      // Maximum name length with JSON escaping, maximum action count, all on.
+      const names = Array.from({ length: 100 }, (_, i) => String(i).padStart(96, '"'));
+      const globals = Object.fromEntries(names.map(name => [name, { url: "https://example.invalid" }]));
+      const wire = (extra: object) => {
+        const config = JSON.stringify({ mcpServers: { ...globals, ...extra } });
+        writeFileSync(globalFile, config);
+        return JSON.stringify({ ...request, repository: null, repositorySha256: null, globalSha256: sha(config),
+          servers: names.map(name => ({ name, source: "global" })) });
+      };
+      const tooMany = await start({ wire: wire({ extra: { command: "no" } }) });
+      assert.equal(tooMany.marker, undefined);
+      assert.match(tooMany.errors[0], /limit of 100/);
+      assert.deepEqual(entries, []);
+      const fits = await start({ wire: wire({ broken: {}, " invalid": { command: "no" }, ["a".repeat(97)]: { url: "no" } }) });
+      assert.ok(fits.marker);
+      assert.equal(fits.rows().length, 100);
+      assert.match(fits.statuses.mcp, /100\/100/);
+    });
+
+    it("blocks native and interactive mutations until Pi creates the session file", async () => {
+      const { start, request, entries } = fixture({ persisted: false });
+      const native = await start();
+      assert.ok(native.marker, "the seed must still allow the first prompt");
+      const [panel] = native.binding.probe();
+      for (const row of panel.snapshot().rows) {
+        assert.equal(row.actions.length, 1, "no restart or authentication");
+        assert.match(row.actions[0].disabledReason!, /first message/);
+        assert.throws(() => prepare(panel, row.actions[0].actionRef));
+      }
+      const attached = await start({ mode: "tui", writer: "" });
+      await attached.binding.commands.get("mcp")!.handler("", attached.ctx);
+      assert.match(attached.errors[0], /first message/);
+      assert.equal(existsSync(request.sessionFile), false);
+      assert.equal(entries.length, 1);
+      writeFileSync(request.sessionFile, "synthetic conversation");
+      const beforePark = prepare(panel, panel.snapshot().rows[0].actions[0].actionRef);
+      rmSync(request.sessionFile);
+      assert.equal(await apply(panel, beforePark), "noChange");
+      writeFileSync(request.sessionFile, "synthetic conversation");
+      await native.toggle("alpha");
+      assert.equal(entries.length, 2);
+    });
+
+    it("rejects malformed, misbound, conflicting and stale first launches without fallback", async () => {
+      const { start, request, entries, repoFile } = fixture();
+      const invalid = (patch: object) => ({ wire: JSON.stringify({ ...request, ...patch }) });
+      for (const options of [
+        { wire: "{" }, { wire: " ".repeat(32769) }, { writer: "0" }, { writer: "4294967296" }, { flags: { mcp: "later" } },
+        invalid({ version: 2 }), invalid({ agentId: "different" }), invalid({ sessionFile: "/other.jsonl" }),
+        invalid({ repository: "." }), invalid({ repositorySha256: null }), invalid({ globalSha256: null }),
+        invalid({ servers: [...request.servers, request.servers[0]] }),
+        ...["bad", "hidden", "unknown", " ", "tab\t", "a".repeat(97)].map(name =>
+          invalid({ servers: [...request.servers, { name, source: "global" }] })),
+      ]) {
+        const result = await start(options);
+        assert.equal(result.marker, undefined);
+        assert.ok(result.errors.length);
+        assert.deepEqual(result.binding.probe(), []);
+      }
+      process.env[MCP_ENABLED_SNAPSHOT_ENV] = JSON.stringify({ version: 1, servers: [] });
+      assert.equal((await start()).marker, undefined);
+      writeFileSync(repoFile, `${repoConfig}\n`);
+      assert.equal((await start()).marker, undefined, "before seeding, even whitespace changes the witness");
+      rmSync(repoFile);
+      writeFileSync(repoFile + ".target", repoConfig);
+      symlinkSync(repoFile + ".target", repoFile);
+      assert.equal((await start()).marker, undefined, "same bytes via symlink are not the checked file");
+      assert.deepEqual(entries, []);
     });
   });
 

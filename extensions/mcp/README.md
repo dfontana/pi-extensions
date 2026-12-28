@@ -96,9 +96,23 @@ For a launcher such as Demi that offers `names` / `inherit` / `none` modes, use 
 
 This flag controls this external extension only; it does not use or configure Pi's built-in MCP support.
 
+## Demi New project
+
+When the owner makes an explicit MCP choice for a new planning lead, Demi supplies a one-shot `DEMI_PROJECT_MCP` v1 handoff **instead of** `--mcp` or a child snapshot. An empty selection means all off. A missing or blank handoff leaves ordinary launches unchanged. This is a private launcher protocol, not a setting to put in a shell profile.
+
+- The handoff names the agent, absolute Pi session file, seed, selected names and their global/repository sources. It pins the original config bytes by SHA-256. The extension consumes it at `session_start`, before loading servers. It confirms successful RPC initialization with `demi.projectMcp.v1` (`launch` and a digest of the exact handoff bytes), not the footer count. Interactive attach does not emit that marker.
+- Global config still comes from Pi’s agent directory. A repository root is permitted **only** for repository choices. Only those entries from its `.mcp.json` are exposed. Other entries there still shadow same-name globals. With no repository choices only the global file is read. Neither mode reads the private lead’s `./.mcp.json`, changes its working directory, grants project trust, or runs servers at startup. Relative commands and `cwd` retain normal Pi behavior.
+- Scoped lists omit globals without a usable transport or selectable name (1–96 printable ASCII characters, no leading or trailing spaces). The native panel supports at most 100 visible servers. A larger scoped list is rejected before seeding or confirmation; reduce the configured servers and reopen. A rejected handoff stays restricted on `/reload` rather than loading ordinary cwd config.
+- The first launch checks regular, non-symlink source files (up to 1 MiB each) and seeds the exact set, even when empty. Later `/mcp` choices belong to the active branch. `/reload` reuses the process-local scope for this session; resume and attach require Demi to supply it again. Pi normally writes a new session file only after the first user or assistant message. Until that file exists, scoped panel changes (including restart and re-authentication) are unavailable. Send a first message, then reopen the panel.
+- A later launch tolerates whitespace and unrelated edits, but rechecks the sources and normalized definitions of **every original choice** (even disabled ones) and every currently enabled server. This includes expanded environment and authentication values. A mismatch leaves MCP unavailable rather than substituting a same-name server. Restore the original definitions and reopen through Demi, or start a new project with fresh choices.
+
+Load the extension through its actual entry path, not a symlink or alias. Native panel discovery and project handoff require Pi’s `mcp` command source to match the defining entry exactly. If discovery or confirmation fails, correct the extension path and reopen the project through Demi.
+
+Scoped branch records use `mcp-project-enabled-v1` with names and private identity hashes, not configuration or credentials. An older extension cannot interpret these as ordinary name-only choices. Use a compatible extension and reopen through Demi; direct opens cannot recover repository authority from session history. Worker handoff remains the ordinary v1 name/identity snapshot below, never the project handoff. The existing 16 KiB serialized child limit still applies (oversize snapshots are omitted).
+
 ## Session persistence
 
-The enabled set is recorded in the session as an `mcp-enabled` custom entry (server names and identity hashes only) whenever it changes: on closing the `/mcp` panel and after a successful Shift+A re-authentication. Unchanged sets are not re-recorded.
+For ordinary Pi sessions, the enabled set is recorded in the session as an `mcp-enabled` custom entry (server names and identity hashes only) whenever it changes: on closing the `/mcp` panel and after a successful Shift+A re-authentication. Unchanged sets are not re-recorded.
 
 On `/reload`, resume, or fork, the newest record on the active branch is restored when the process has no explicit `--mcp`; an original CLI selection is reapplied on those `session_start` events instead and may override later panel changes. Navigating with `/tree` adopts the target branch's record even when the process started with `--mcp` (all off when the branch has none). Thus the flag is a startup selection, not a permanent denylist. Without a CLI override, `/new` starts with everything off. Servers are matched by name when restoring saved branch state, so a server whose configuration changed stays enabled; a server no longer configured stays off and produces a warning. Restoring never connects: servers reconnect lazily on first use.
 
