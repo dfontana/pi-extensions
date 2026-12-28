@@ -30,7 +30,7 @@ Each extension has its own README covering configuration, provided tools/command
 | [improved-footer](extensions/improved-footer/README.md) | Footer with jj bookmark support and accurate OpenRouter cost tracking |
 | [mcp](extensions/mcp/README.md) | Lean MCP client: `.mcp.json` servers behind a single `mcp` proxy tool, `/mcp` panel |
 | [no-git-for-jj](extensions/no-git-for-jj/README.md) | Blocks `git` commands in jj repos, suggesting the `jj` equivalent |
-| [notify](extensions/notify/README.md) | Bell, desktop notification, and Zellij tab dot when Pi is ready for input |
+| [notify](extensions/notify/README.md) | Desktop notification when Pi is ready for input |
 | [pane-control](extensions/pane-control/README.md) | Control visible Kitty or Zellij panes when the user asks for a real terminal interaction |
 | [prompt-stash](extensions/prompt-stash/README.md) | Stash/restore the prompt editor with `Alt+Shift+S` |
 | [model-query](extensions/model-query/README.md) | `model_query` tool: resolve one usable model by deterministic policy |
